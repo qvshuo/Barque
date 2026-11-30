@@ -2,7 +2,7 @@
 {% from 'forms.html' import group, subscription, savebar with context %}
 {% block content %}
   <h1>订阅</h1>
-  <form id="management" data-revision="{{ groups.revision }}">
+  <form id="management" data-revision="{{ groups.revision }}" data-form-state="clean" aria-busy="false">
     <fieldset>
       <div id="groups">
         {% for entry in groups.categories %}

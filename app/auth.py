@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import secrets
 import threading
 import time
@@ -13,6 +14,14 @@ from app.database import Database
 
 COOKIE_NAME = "barque_session"
 SESSION_SECONDS = 7 * 24 * 3600
+
+
+class RateLimitError(PermissionError):
+    """Raised when login failures exceed the sliding-window threshold."""
+
+    def __init__(self, message: str, retry_after: int = 60):
+        super().__init__(message)
+        self.retry_after = max(1, int(retry_after))
 
 
 class Authentication:
@@ -46,7 +55,8 @@ class Authentication:
             while self.failures and self.failures[0] < now - 60:
                 self.failures.popleft()
             if len(self.failures) >= 10:
-                raise PermissionError("尝试次数过多，请一分钟后重试")
+                retry_after = max(1, math.ceil(self.failures[0] + 60 - now))
+                raise RateLimitError("尝试次数过多，请一分钟后重试", retry_after=retry_after)
             self.failures.append(now)
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")

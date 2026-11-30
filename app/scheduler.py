@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from app.bark import send_bark_notification
 from app.database import Database
 from app.exchange import ExchangeService
-from app.renewals import cycle_key, is_cycle_renewed
+from app.renewals import CycleState, cycle_key, cycle_needs_reminder, is_cycle_renewed
 from app.subscriptions import build_dashboard, collect_active_cycle_keys
 
 logger = logging.getLogger(__name__)
@@ -74,9 +74,8 @@ class Scheduler:
                         )
                         for group in dashboard["category_groups"]
                         for item in group["subscription_items"]
-                        if item["status"] == "expiring"
+                        if cycle_needs_reminder(CycleState(item["cycle_state"]))
                         and item["notify_enabled"]
-                        and item["button_state"]["status_kind"] != "renewed"
                     }
                     retry_at = self.database.next_notification_retry_at(keys)
                     if retry_at is not None:
@@ -131,7 +130,7 @@ class Scheduler:
             for item in group["subscription_items"]:
                 if self.stop_event.is_set():
                     return
-                if item["status"] != "expiring":
+                if not cycle_needs_reminder(CycleState(item["cycle_state"])):
                     continue
                 latest = self.database.get_config()
                 if latest.app != config.app:

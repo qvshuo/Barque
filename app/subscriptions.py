@@ -7,7 +7,17 @@ from datetime import date, timedelta
 from dateutil.relativedelta import relativedelta
 
 from app.config import Config, SubscriptionConfig
-from app.renewals import build_button_state, cycle_key, is_cycle_renewed
+from app.exchange import resolve_rate_status
+from app.renewals import (
+    CycleState,
+    build_button_state,
+    cycle_counts_in_monthly_due,
+    cycle_key,
+    cycle_needs_reminder,
+    is_cycle_renewed,
+    resolve_cycle_state,
+    visual_progress_percent,
+)
 
 # Approximate billing cycles per year for yearly-cost estimation.
 YEARLY_MULTIPLIERS = {
@@ -77,12 +87,13 @@ def build_dashboard(
             renewed_cycles,
         )
         items.append(item)
-        if item["status"] == "expiring" and item["button_state"]["status_kind"] != "renewed":
+        cycle_state = CycleState(item["cycle_state"])
+        if cycle_needs_reminder(cycle_state):
             expiring_count += 1
         if (
             item["renewal_date"][:7] == today.isoformat()[:7]
             and item["amount_cny"] is not None
-            and item["button_state"]["status_kind"] != "renewed"
+            and cycle_counts_in_monthly_due(cycle_state)
         ):
             monthly_due_cny += item["amount_cny"]
         if item["yearly_estimated_cny"] is not None:
@@ -145,6 +156,8 @@ def build_subscription_item(
     cycle_renewed = is_cycle_renewed(
         renewed_cycles or {}, subscription_id, payment_date.isoformat(), renewal_date.isoformat()
     )
+    cycle_state = resolve_cycle_state(days_left, cycle_renewed, remind_before_days)
+    rate_status = resolve_rate_status(subscription.currency, rates_cache)
 
     amount_cny = amount_to_cny(subscription.amount, subscription.currency, rates_cache)
     yearly_estimated_cny = (
@@ -162,10 +175,13 @@ def build_subscription_item(
         "renewal_date": renewal_date.isoformat(),
         "days_left": days_left,
         "progress_percent": progress_percent,
+        "visual_progress_percent": visual_progress_percent(days_left, progress_percent),
         "status": "expiring" if today >= reminder_start else "active",
+        "cycle_state": cycle_state.value,
         "amount": round(subscription.amount, 2),
         "currency": subscription.currency,
         "amount_cny": amount_cny,
+        "rate_status": rate_status.value,
         "yearly_estimated_cny": yearly_estimated_cny,
         "notify_enabled": subscription.notify_enabled,
         "button_state": build_button_state(days_left, cycle_renewed, remind_before_days),

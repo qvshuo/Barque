@@ -9,6 +9,7 @@ import time
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict
+from enum import StrEnum
 from pathlib import Path
 
 from app.config import (
@@ -24,6 +25,17 @@ from app.config import (
 class SubscriptionConflictError(ValueError):
     pass
 
+
+class NotificationStatus(StrEnum):
+    """Delivery states for per-cycle Bark notification attempts."""
+
+    PENDING = "pending"
+    SUCCESS = "success"
+    FAILED = "failed"
+
+
+NOTIFICATION_LEASE_SECONDS = 300
+NOTIFICATION_RETRY_SECONDS = 60
 
 # Business entities use explicit methods; the generic interface only serves caches.
 RUNTIME_STATE_KEYS = {"exchange_rates"}
@@ -350,8 +362,8 @@ class Database:
         placeholders = ",".join("?" for _ in cycle_keys)
         with self.connect() as connection:
             return connection.execute(
-                f"SELECT MIN(retry_at) FROM notification_attempts WHERE status IN ('pending', 'failed') AND cycle_key IN ({placeholders})",
-                tuple(cycle_keys),
+                f"SELECT MIN(retry_at) FROM notification_attempts WHERE status IN (?, ?) AND cycle_key IN ({placeholders})",
+                (NotificationStatus.PENDING, NotificationStatus.FAILED, *cycle_keys),
             ).fetchone()[0]
 
     def claim_notification(self, cycle_key: str) -> bool:
@@ -362,26 +374,28 @@ class Database:
             row = connection.execute(
                 "SELECT * FROM notification_attempts WHERE cycle_key=?", (cycle_key,)
             ).fetchone()
-            if row and (row["status"] == "success" or row["retry_at"] > now):
+            if row and (row["status"] == NotificationStatus.SUCCESS or row["retry_at"] > now):
                 return False
             connection.execute(
-                """INSERT INTO notification_attempts VALUES (?, 'pending', 1, ?, ?, NULL)
-                ON CONFLICT(cycle_key) DO UPDATE SET status='pending', attempts=attempts+1,
+                """INSERT INTO notification_attempts VALUES (?, ?, 1, ?, ?, NULL)
+                ON CONFLICT(cycle_key) DO UPDATE SET status=excluded.status, attempts=attempts+1,
                 updated_at=excluded.updated_at, retry_at=excluded.retry_at, error=NULL""",
-                (cycle_key, now, now + 300),
+                (
+                    cycle_key,
+                    NotificationStatus.PENDING,
+                    now,
+                    now + NOTIFICATION_LEASE_SECONDS,
+                ),
             )
             return True
 
     def finish_notification(self, cycle_key: str, success: bool):
         now = time.time()
+        status = NotificationStatus.SUCCESS if success else NotificationStatus.FAILED
+        retry_at = 0.0 if success else now + NOTIFICATION_RETRY_SECONDS
+        error = None if success else "Bark 发送失败"
         with self.connect() as connection:
             connection.execute(
                 "UPDATE notification_attempts SET status=?, updated_at=?, retry_at=?, error=? WHERE cycle_key=?",
-                (
-                    "success" if success else "failed",
-                    now,
-                    now + 60,
-                    None if success else "Bark 发送失败",
-                    cycle_key,
-                ),
+                (status, now, retry_at, error, cycle_key),
             )

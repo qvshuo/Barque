@@ -9,8 +9,14 @@ from unittest.mock import patch
 import httpx
 
 from app.config import AppConfig, SubscriptionConfig, validate_subscription_id
-from app.database import Database, SubscriptionConflictError
-from app.exchange import ExchangeService
+from app.database import Database, NotificationStatus, SubscriptionConflictError
+from app.exchange import ExchangeService, RateStatus, resolve_rate_status
+from app.renewals import (
+    CycleState,
+    cycle_counts_in_monthly_due,
+    cycle_needs_reminder,
+    resolve_cycle_state,
+)
 from app.scheduler import Scheduler
 from app.subscriptions import (
     add_cycles,
@@ -118,6 +124,42 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(before["status"], "active")
         self.assertEqual(due["status"], "expiring")
 
+    def test_cycle_state_machine_and_rate_status(self):
+        self.assertEqual(resolve_cycle_state(10, False, 7), CycleState.NORMAL)
+        self.assertEqual(resolve_cycle_state(7, False, 7), CycleState.SOON)
+        self.assertEqual(resolve_cycle_state(0, False, 7), CycleState.URGENT)
+        self.assertEqual(resolve_cycle_state(0, True, 7), CycleState.PAID)
+        self.assertFalse(cycle_needs_reminder(CycleState.NORMAL))
+        self.assertTrue(cycle_needs_reminder(CycleState.SOON))
+        self.assertTrue(cycle_needs_reminder(CycleState.URGENT))
+        self.assertFalse(cycle_needs_reminder(CycleState.PAID))
+        self.assertTrue(cycle_counts_in_monthly_due(CycleState.URGENT))
+        self.assertFalse(cycle_counts_in_monthly_due(CycleState.PAID))
+
+        def convert(amount, currency, cache):
+            return amount if currency == "CNY" else None
+
+        due_today = build_subscription_item(
+            subscription(payment_date="2024-02-29"), 7, {}, convert, date(2024, 2, 29)
+        )
+        self.assertEqual(due_today["cycle_state"], "urgent")
+        self.assertEqual(due_today["progress_percent"], 0)
+        self.assertEqual(due_today["visual_progress_percent"], 100)
+        self.assertEqual(due_today["rate_status"], "base")
+
+        unsupported = build_subscription_item(
+            subscription(currency="ZZZ"), 7, {}, convert, date(2024, 2, 20)
+        )
+        pending = build_subscription_item(
+            subscription(currency="USD"), 7, {"rates": {"CNY": 1.0}}, convert, date(2024, 2, 20)
+        )
+        self.assertEqual(unsupported["rate_status"], "unsupported")
+        self.assertEqual(pending["rate_status"], "pending")
+        self.assertEqual(
+            resolve_rate_status("USD", {"rates": {"CNY": 1.0, "USD": 0.14}}),
+            RateStatus.AVAILABLE,
+        )
+
 
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -174,7 +216,10 @@ class DatabaseTests(unittest.TestCase):
             self.assertFalse(Database(Path(self.temp.name)).claim_notification("cycle"))
         with self.db.connect() as conn:
             row = conn.execute("SELECT * FROM notification_attempts").fetchone()
-            self.assertEqual((row["status"], row["attempts"]), ("success", 3))
+            self.assertEqual(
+                (row["status"], row["attempts"], row["retry_at"], row["error"]),
+                (NotificationStatus.SUCCESS, 3, 0.0, None),
+            )
 
     def test_concurrent_claim_only_one_sender(self):
         with ThreadPoolExecutor(max_workers=8) as pool:

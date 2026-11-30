@@ -1,8 +1,43 @@
 const page = document.body.dataset.page;
 const form = document.querySelector("#management, #settings-form");
-let saved = "",
-  busy = false,
-  noticeTimer;
+let noticeTimer;
+
+class ApiError extends Error {
+  constructor(message, status = 0, code = "network_error") {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/**
+ * Minimal zero-dependency finite state machine helper.
+ * Each transition may specify a target string or reducer function `(ctx, payload, state) => nextState`.
+ */
+function createMachine({ initial, context = {}, transitions = {}, onTransition }) {
+  let state = initial;
+  const ctx = { ...context };
+  const machine = {
+    get state() {
+      return state;
+    },
+    get context() {
+      return ctx;
+    },
+    send(event, payload) {
+      const handler = transitions[state]?.[event];
+      if (!handler) return false;
+      const prev = state;
+      const next = typeof handler === "function" ? handler(ctx, payload, prev) : handler;
+      if (!next) return false;
+      state = next;
+      onTransition?.(state, ctx, prev, event, payload);
+      return true;
+    },
+  };
+  return machine;
+}
 
 function feedback(message, error = false) {
   const box = document.querySelector("#feedback");
@@ -14,37 +49,115 @@ function feedback(message, error = false) {
   }, 6000);
 }
 
-function requireLogin() {
-  document.querySelector("#reauth-open").hidden = false;
-  const dialog = document.querySelector("#reauth");
-  if (!dialog.open) dialog.showModal();
+const reauth = document.querySelector("#reauth");
+const reauthOpen = document.querySelector("#reauth-open");
+const reauthForm = document.querySelector("#reauth-form");
+const reauthCancel = document.querySelector("#reauth-cancel");
+
+function renderReauth(state, ctx) {
+  document.body.dataset.authState = state;
+  reauthOpen.hidden = state !== "deferred";
+  const submitting = state === "submitting";
+  const shouldOpen = state === "prompting" || submitting;
+  if (shouldOpen && !reauth.open) reauth.showModal();
+  if (!shouldOpen && reauth.open) reauth.close();
+  const submitBtn = reauthForm.querySelector("[type=submit]");
+  submitBtn.disabled = submitting;
+  submitBtn.textContent = submitting ? "登录中…" : "登录";
+  const errorBox = reauthForm.querySelector(".error");
+  errorBox.textContent = ctx.error;
+  errorBox.hidden = !ctx.error;
 }
+
+const reauthMachine = createMachine({
+  initial: page === "login" ? "unauthenticated" : "authenticated",
+  context: { error: "" },
+  transitions: {
+    authenticated: {
+      EXPIRE: (ctx) => {
+        ctx.error = "";
+        return "prompting";
+      },
+    },
+    deferred: {
+      EXPIRE: (ctx) => {
+        ctx.error = "";
+        return "prompting";
+      },
+      OPEN: (ctx) => {
+        ctx.error = "";
+        return "prompting";
+      },
+    },
+    prompting: {
+      DISMISS: (ctx) => {
+        ctx.error = "";
+        return "deferred";
+      },
+      SUBMIT: (ctx) => {
+        ctx.error = "";
+        return "submitting";
+      },
+    },
+    submitting: {
+      SUCCESS: (ctx) => {
+        ctx.error = "";
+        return "authenticated";
+      },
+      FAIL: (ctx, payload) => {
+        ctx.error = payload.message;
+        return "prompting";
+      },
+    },
+  },
+  onTransition(state, ctx, _prev, event) {
+    renderReauth(state, ctx);
+    if (event === "SUCCESS") {
+      reauthForm.reset();
+      window.dispatchEvent(new Event("barque:authenticated"));
+    }
+  },
+});
+
+function requireLogin() {
+  reauthMachine.send("EXPIRE");
+}
+
 async function api(path, method = "GET", data = {}) {
   let response;
   try {
     response = await fetch(`/api${path}`, {
       method,
       signal: AbortSignal.timeout(30000),
-      headers: method === "GET" ? {} : {
-        "Content-Type": "application/json",
-        "X-Barque-Request": "1"
-      },
+      headers:
+        method === "GET"
+          ? {}
+          : {
+              "Content-Type": "application/json",
+              "X-Barque-Request": "1",
+            },
       body: method === "GET" ? undefined : JSON.stringify(data),
     });
   } catch (error) {
-    throw new Error(
-      error.name === "TimeoutError" ?
-      "请求超时，请刷新页面确认后重试" :
-      "网络连接失败，请检查连接后重试",
+    throw new ApiError(
+      error.name === "TimeoutError"
+        ? "请求超时，请刷新页面确认后重试"
+        : "网络连接失败，请检查连接后重试",
+      0,
+      error.name === "TimeoutError" ? "timeout" : "network_error",
     );
   }
   if (response.status === 401 && !path.startsWith("/auth/")) {
     requireLogin();
-    throw new Error("请重新登录后保存");
+    throw new ApiError("请重新登录后保存", 401, "unauthorized");
   }
   if (!response.ok) {
     const value = await response.json().catch(() => null);
-    throw new Error(value?.error || `请求失败 (${response.status})`);
+    throw new ApiError(
+      value?.error || `请求失败 (${response.status})`,
+      response.status,
+      value?.code || `http_${response.status}`,
+    );
   }
   return response.status === 204 ? undefined : response.json();
 }
@@ -65,7 +178,7 @@ function confirmAction(title, description, accept = "放弃更改", cancel = "�
       resolve(dialog.returnValue === "ok");
     };
     dialog.addEventListener("close", close, {
-      once: true
+      once: true,
     });
     ok.onclick = () => dialog.close("ok");
     no.onclick = () => dialog.close("cancel");
@@ -109,39 +222,232 @@ function snapshot() {
   return form ? JSON.stringify(page === "subscriptions" ? groups() : settings()) : "";
 }
 
-function dirty() {
-  return snapshot() !== saved;
+function labels() {
+  for (const entry of document.querySelectorAll("#groups > .editor-group, .editor")) {
+    const isGroup = entry.classList.contains("editor-group");
+    const value =
+      entry.querySelector(isGroup ? "[name=category]" : "[name=name]").value ||
+      (isGroup ? "新分类" : "新订阅");
+    entry.setAttribute("aria-label", value);
+    for (const [action, label] of [
+      ["up", "上移"],
+      ["down", "下移"],
+      ["delete", "删除"],
+    ])
+      entry
+        .querySelector(`.order [data-action=${action}]`)
+        .setAttribute("aria-label", `${value}${isGroup ? " 分类" : ""} ${label}`);
+  }
 }
 
-function sync() {
-  if (!form) return;
-  const changed = dirty();
-  if (page === "subscriptions") labels();
-  form.querySelector(".savebar").style.visibility = changed ? "visible" : "hidden";
-  form.querySelector(".dirty").hidden = !changed;
-  form.querySelector(".save").disabled = busy || !changed;
-  if (page === "settings") {
-    document.querySelector("#import").disabled = document.querySelector("#export").disabled =
-      busy || changed;
-    document.querySelector("#test-notification").disabled =
-      busy || !form.elements.notify_url.value.trim();
-  }
-}
-async function leave(action) {
-  if (busy) return;
-  if (!dirty() || (await confirmAction("放弃未保存的更改？", "离开后，这些更改将不会保存。"))) {
-    const previous = saved;
-    saved = snapshot();
-    try {
-      await action();
-      return true;
-    } catch (error) {
-      saved = previous;
-      throw error;
+function createFormController() {
+  if (!form) return null;
+  const BUSY_STATES = new Set(["submitting", "testing", "importing"]);
+  const dirtyFor = (ctx) => snapshot() !== ctx.saved;
+  const resolveIdle = (ctx) => (dirtyFor(ctx) ? "dirty" : "clean");
+
+  function renderForm(state, ctx) {
+    const busy = BUSY_STATES.has(state);
+    const changed = dirtyFor(ctx);
+    form.dataset.formState = state;
+    form.setAttribute("aria-busy", String(busy));
+    if (page === "subscriptions") labels();
+    form.querySelector("fieldset").disabled = busy;
+    const errorBox = form.querySelector(".error");
+    errorBox.textContent = ctx.error;
+    errorBox.hidden = !ctx.error;
+    form.querySelector(".reload").hidden = state !== "conflict";
+    const showSavebar = changed || state === "conflict" || (state === "error" && Boolean(ctx.error));
+    form.querySelector(".savebar").style.visibility = showSavebar ? "visible" : "hidden";
+    form.querySelector(".dirty").hidden = !changed;
+    const saveButton = form.querySelector(".save");
+    saveButton.disabled = busy || !changed;
+    saveButton.textContent = state === "submitting" ? "保存中…" : "保存";
+    if (page === "settings") {
+      const importBtn = document.querySelector("#import");
+      const exportBtn = document.querySelector("#export");
+      importBtn.disabled = exportBtn.disabled = busy || changed;
+      const hint = changed ? "请先保存或放弃当前未保存的更改" : "";
+      importBtn.title = exportBtn.title = hint;
+      const testBtn = document.querySelector("#test-notification");
+      testBtn.disabled = busy || !form.elements.notify_url.value.trim();
+      testBtn.textContent = state === "testing" ? "发送中…" : "测试通知";
     }
   }
-  return false;
+
+  const machine = createMachine({
+    initial: "clean",
+    context: { saved: snapshot(), error: "", errorIsAuth: false, beforeLeave: "clean" },
+    transitions: {
+      clean: {
+        EDIT: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return resolveIdle(ctx);
+        },
+        TEST_START: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "testing";
+        },
+        IMPORT_START: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "importing";
+        },
+        LEAVE_START: (ctx, _payload, prev) => {
+          ctx.beforeLeave = prev;
+          return "leaving";
+        },
+      },
+      dirty: {
+        EDIT: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return resolveIdle(ctx);
+        },
+        SUBMIT: (ctx) => {
+          if (!dirtyFor(ctx)) return null;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "submitting";
+        },
+        TEST_START: "testing",
+        LEAVE_START: (ctx, _payload, prev) => {
+          ctx.beforeLeave = prev;
+          return "leaving";
+        },
+      },
+      error: {
+        EDIT: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return resolveIdle(ctx);
+        },
+        REAUTH_SUCCESS: (ctx) => {
+          if (!ctx.errorIsAuth) return null;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return resolveIdle(ctx);
+        },
+        SUBMIT: (ctx) => {
+          if (!dirtyFor(ctx)) return null;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "submitting";
+        },
+        TEST_START: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "testing";
+        },
+        IMPORT_START: (ctx) => {
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "importing";
+        },
+        LEAVE_START: (ctx, _payload, prev) => {
+          ctx.beforeLeave = prev;
+          return "leaving";
+        },
+      },
+      conflict: {
+        EDIT: (ctx) => {
+          if (!dirtyFor(ctx)) {
+            ctx.error = "";
+            ctx.errorIsAuth = false;
+            return "clean";
+          }
+          return "conflict";
+        },
+        SUBMIT: (ctx) => {
+          if (!dirtyFor(ctx)) return null;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "submitting";
+        },
+        LEAVE_START: (ctx, _payload, prev) => {
+          ctx.beforeLeave = prev;
+          return "leaving";
+        },
+      },
+      submitting: {
+        SUBMIT_SUCCESS: (ctx, payload) => {
+          ctx.saved = payload.saved;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "clean";
+        },
+        SUBMIT_CONFLICT: (ctx, payload) => {
+          ctx.error = payload.message;
+          ctx.errorIsAuth = false;
+          return "conflict";
+        },
+        SUBMIT_FAIL: (ctx, payload) => {
+          ctx.error = payload.message;
+          ctx.errorIsAuth = Boolean(payload.isAuth);
+          return "error";
+        },
+      },
+      testing: {
+        TEST_DONE: (ctx) => resolveIdle(ctx),
+      },
+      importing: {
+        IMPORT_SUCCESS: (ctx, payload) => {
+          ctx.saved = payload.saved;
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return "clean";
+        },
+        IMPORT_FAIL: (ctx) => resolveIdle(ctx),
+      },
+      leaving: {
+        LEAVE_CANCEL: (ctx) => {
+          if ((ctx.beforeLeave === "conflict" || ctx.beforeLeave === "error") && dirtyFor(ctx)) {
+            return ctx.beforeLeave;
+          }
+          ctx.error = "";
+          ctx.errorIsAuth = false;
+          return resolveIdle(ctx);
+        },
+      },
+    },
+    onTransition: renderForm,
+  });
+
+  return {
+    get state() {
+      return machine.state;
+    },
+    send: machine.send,
+    isBusy: () => BUSY_STATES.has(machine.state),
+    isDirty: () => dirtyFor(machine.context),
+    shouldGuardUnload: () =>
+      machine.state !== "leaving" && (BUSY_STATES.has(machine.state) || dirtyFor(machine.context)),
+    render: () => renderForm(machine.state, machine.context),
+  };
 }
+
+const formController = createFormController();
+
+async function leave(action) {
+  if (formController?.isBusy()) return false;
+  if (
+    formController?.isDirty() &&
+    !(await confirmAction("放弃未保存的更改？", "离开后，这些更改将不会保存。"))
+  ) {
+    return false;
+  }
+  formController?.send("LEAVE_START");
+  try {
+    await action();
+    return true;
+  } catch (error) {
+    formController?.send("LEAVE_CANCEL");
+    throw error;
+  }
+}
+
 const confirmation = document.querySelector("#confirm");
 confirmation.addEventListener("keydown", (event) => {
   if (event.key !== "Tab") return;
@@ -157,7 +463,7 @@ confirmation.addEventListener("keydown", (event) => {
   }
 });
 window.addEventListener("beforeunload", (event) => {
-  if (dirty() || busy) {
+  if (formController?.shouldGuardUnload()) {
     event.preventDefault();
     event.returnValue = "";
   }
@@ -166,26 +472,27 @@ document.addEventListener("click", (event) => {
   const link = event.target.closest("a[href]");
   if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button)
     return;
-  if ((dirty() || busy) && link.origin === location.origin) {
+  if (formController?.shouldGuardUnload() && link.origin === location.origin) {
     event.preventDefault();
     void leave(() => location.assign(link.href));
   }
 });
-saved = snapshot();
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted) {
-    if (!dirty()) location.reload();
-    else sync();
-  }
+  if (!event.persisted) return;
+  if (!formController || !formController.isDirty()) location.reload();
+  else formController.render();
 });
+
+let loggingOut = false;
 document.querySelector("#logout")?.addEventListener("click", async () => {
+  if (loggingOut) return;
   try {
     await leave(async () => {
-      busy = true;
+      loggingOut = true;
       try {
         await api("/auth/logout", "POST");
       } finally {
-        busy = false;
+        loggingOut = false;
       }
       location.reload();
     });
@@ -193,84 +500,96 @@ document.querySelector("#logout")?.addEventListener("click", async () => {
     feedback(error.message, true);
   }
 });
-document.querySelector("#login-form")?.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (busy) return;
-  busy = true;
-  const login = event.currentTarget,
-    button = login.querySelector("button"),
-    errorBox = login.querySelector(".error");
-  button.disabled = true;
-  button.textContent = "登录中…";
-  errorBox.hidden = true;
-  try {
-    await api("/auth/login", "POST", {
-      password: login.elements.password.value
-    });
-    busy = false;
-    location.reload();
-  } catch (error) {
-    errorBox.textContent = error.message;
-    errorBox.hidden = false;
-  } finally {
-    busy = false;
-    button.disabled = false;
-    button.textContent = "登录";
+
+const loginForm = document.querySelector("#login-form");
+if (loginForm) {
+  function renderLogin(state, ctx) {
+    const submitting = state === "submitting";
+    const button = loginForm.querySelector("button");
+    const errorBox = loginForm.querySelector(".error");
+    loginForm.dataset.formState = state;
+    loginForm.setAttribute("aria-busy", String(submitting));
+    button.disabled = submitting;
+    button.textContent = submitting ? "登录中…" : "登录";
+    errorBox.textContent = ctx.error;
+    errorBox.hidden = !ctx.error;
   }
-});
-const reauth = document.querySelector("#reauth");
-document.querySelector("#reauth-open").addEventListener("click", requireLogin);
-document.querySelector("#reauth-cancel").addEventListener("click", () => reauth.close());
-document.querySelector("#reauth-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const login = event.currentTarget,
-    button = login.querySelector("[type=submit]"),
-    errorBox = login.querySelector(".error");
-  if (button.disabled) return;
-  button.disabled = true;
-  errorBox.hidden = true;
-  try {
-    await api("/auth/login", "POST", {
-      password: login.elements.password.value
-    });
-    login.reset();
-    reauth.close();
-    document.querySelector("#reauth-open").hidden = true;
-    window.dispatchEvent(new Event("barque:authenticated"));
-  } catch (error) {
-    errorBox.textContent = error.message;
-    errorBox.hidden = false;
-  } finally {
-    button.disabled = false;
-  }
-});
-reauth.addEventListener("close", () => document.querySelector("#reauth-form").reset());
-if (form) {
-  saved = snapshot();
-  form.addEventListener("input", (event) => {
-    if (event.target.name === "currency") event.target.value = event.target.value
-      .toUpperCase();
-    sync();
+  const loginMachine = createMachine({
+    initial: "idle",
+    context: { error: "" },
+    transitions: {
+      idle: {
+        SUBMIT: (ctx) => {
+          ctx.error = "";
+          return "submitting";
+        },
+      },
+      submitting: {
+        SUCCESS: (ctx) => {
+          ctx.error = "";
+          return "idle";
+        },
+        FAIL: (ctx, payload) => {
+          ctx.error = payload.message;
+          return "idle";
+        },
+      },
+    },
+    onTransition: renderLogin,
   });
-  form.addEventListener("change", sync);
+  loginForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!loginMachine.send("SUBMIT")) return;
+    try {
+      await api("/auth/login", "POST", {
+        password: loginForm.elements.password.value,
+      });
+      loginMachine.send("SUCCESS");
+      location.reload();
+    } catch (error) {
+      loginMachine.send("FAIL", { message: error.message });
+    }
+  });
+}
+
+reauthOpen.addEventListener("click", () => reauthMachine.send("OPEN"));
+reauthCancel.addEventListener("click", () => reauthMachine.send("DISMISS"));
+reauthForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!reauthMachine.send("SUBMIT")) return;
+  try {
+    await api("/auth/login", "POST", {
+      password: reauthForm.elements.password.value,
+    });
+    reauthMachine.send("SUCCESS");
+  } catch (error) {
+    reauthMachine.send("FAIL", { message: error.message });
+  }
+});
+reauth.addEventListener("close", () => {
+  reauthForm.reset();
+  if (reauthMachine.state === "prompting") reauthMachine.send("DISMISS");
+});
+
+if (formController) {
+  window.addEventListener("barque:authenticated", () => formController.send("REAUTH_SUCCESS"));
+  form.addEventListener("input", (event) => {
+    if (event.target.name === "currency") event.target.value = event.target.value.toUpperCase();
+    formController.send("EDIT");
+  });
+  form.addEventListener("change", () => formController.send("EDIT"));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (busy || !dirty()) return;
-    busy = true;
-    const fieldset = form.querySelector("fieldset"),
-      button = form.querySelector(".save"),
-      errorBox = form.querySelector(".error"),
-      focused = document.activeElement;
+    const button = form.querySelector(".save");
+    const focused = document.activeElement;
+    if (!formController.send("SUBMIT")) return;
     const payload =
-      page === "subscriptions" ? {
-        categories: groups(),
-        revision: form.dataset.revision
-      } :
-      settings();
-    fieldset.disabled = true;
-    button.textContent = "保存中…";
-    button.disabled = true;
-    errorBox.hidden = true;
+      page === "subscriptions"
+        ? {
+            categories: groups(),
+            revision: form.dataset.revision,
+          }
+        : settings();
     try {
       const result = await api(
         page === "subscriptions" ? "/subscription-groups" : "/settings",
@@ -279,25 +598,31 @@ if (form) {
       );
       if (page === "subscriptions") applyGroups(result);
       else applySettings(result);
-      fieldset.disabled = false;
-      saved = snapshot();
-      form.querySelector(".reload").hidden = true;
+      formController.send("SUBMIT_SUCCESS", { saved: snapshot() });
       feedback("已保存");
     } catch (error) {
-      errorBox.textContent = error.message;
-      errorBox.hidden = false;
-      if (page === "subscriptions") form.querySelector(".reload").hidden = false;
+      if (
+        page === "subscriptions" &&
+        (error.status === 409 || error.code === "revision_conflict")
+      ) {
+        formController.send("SUBMIT_CONFLICT", { message: error.message });
+      } else {
+        formController.send("SUBMIT_FAIL", {
+          message: error.message,
+          isAuth: error.status === 401 || error.code === "unauthorized",
+        });
+      }
     } finally {
-      fieldset.disabled = false;
-      busy = false;
-      button.textContent = "保存";
-      sync();
       // Restore lost focus without interrupting navigation or reauthentication.
-      if (form.contains(focused) &&
-          (document.activeElement === document.body || document.activeElement === button) &&
-          !document.querySelector("dialog[open]")) {
-        const target = focused.matches(":enabled") && getComputedStyle(focused).visibility !== "hidden" ?
-          focused : form.querySelector("fieldset input, [data-action=add-group]");
+      if (
+        form.contains(focused) &&
+        (document.activeElement === document.body || document.activeElement === button) &&
+        !document.querySelector("dialog[open]")
+      ) {
+        const target =
+          focused.matches(":enabled") && getComputedStyle(focused).visibility !== "hidden"
+            ? focused
+            : form.querySelector("fieldset input, [data-action=add-group]");
         target?.focus({ preventScroll: target === focused });
       }
     }
@@ -305,25 +630,7 @@ if (form) {
   form
     .querySelector(".reload")
     .addEventListener("click", () => void leave(() => location.reload()));
-  sync();
-}
-
-function labels() {
-  for (const entry of document.querySelectorAll("#groups > .editor-group, .editor")) {
-    const isGroup = entry.classList.contains("editor-group");
-    const value =
-      entry.querySelector(isGroup ? "[name=category]" : "[name=name]").value ||
-      (isGroup ? "新分类" : "新订阅");
-    entry.setAttribute("aria-label", value);
-    for (const [action, label] of [
-        ["up", "上移"],
-        ["down", "下移"],
-        ["delete", "删除"],
-      ])
-      entry
-      .querySelector(`.order [data-action=${action}]`)
-      .setAttribute("aria-label", `${value}${isGroup ? " 分类" : ""} ${label}`);
-  }
+  formController.render();
 }
 
 function orderActions() {
@@ -353,22 +660,24 @@ function applyGroups(result) {
   });
   orderActions();
 }
+
 if (page === "subscriptions") {
   orderActions();
   const names = new Intl.DisplayNames(["zh-CN"], {
-    type: "currency"
+    type: "currency",
   });
   for (const option of document.querySelectorAll("#currencies option"))
     option.textContent = names.of(option.value) || option.textContent;
   form.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action]");
-    if (!button || busy) return;
+    if (!button || formController.isBusy()) return;
     const action = button.dataset.action;
     let focusTarget;
     if (action === "add-group" || action === "add-subscription") {
       const fragment = document
-        .querySelector(action === "add-group" ? "#group-template" :
-          "#subscription-template")
+        .querySelector(
+          action === "add-group" ? "#group-template" : "#subscription-template",
+        )
         .content.cloneNode(true);
       const root = fragment.firstElementChild;
       if (action === "add-subscription") {
@@ -380,32 +689,32 @@ if (page === "subscriptions") {
           `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
       }
       const target =
-        action === "add-group" ?
-        document.querySelector("#groups") :
-        button.closest(".editor-group").querySelector(".editors");
+        action === "add-group"
+          ? document.querySelector("#groups")
+          : button.closest(".editor-group").querySelector(".editors");
       target.append(fragment);
       root.querySelector("input").focus();
     } else {
       const entry = button.closest(".editor, .editor-group");
       if (action === "delete") {
         const sibling = entry.nextElementSibling || entry.previousElementSibling;
-        focusTarget = sibling?.querySelector("input") ||
-          (entry.classList.contains("editor") ?
-            entry.closest(".editor-group").querySelector("[data-action=add-subscription]") :
-            form.querySelector("[data-action=add-group]"));
+        focusTarget =
+          sibling?.querySelector("input") ||
+          (entry.classList.contains("editor")
+            ? entry.closest(".editor-group").querySelector("[data-action=add-subscription]")
+            : form.querySelector("[data-action=add-group]"));
         entry.remove();
       }
       if (action === "up" && entry.previousElementSibling)
         entry.previousElementSibling.before(entry);
-      if (action === "down" && entry.nextElementSibling) entry.nextElementSibling.after(
-        entry);
+      if (action === "down" && entry.nextElementSibling) entry.nextElementSibling.after(entry);
       if (action === "up" || action === "down") focusTarget = button;
     }
     orderActions();
-    sync();
+    formController.send("EDIT");
     if (focusTarget) {
-      if (focusTarget.disabled) focusTarget = focusTarget.closest(".editor, .editor-group")
-        .querySelector("input");
+      if (focusTarget.disabled)
+        focusTarget = focusTarget.closest(".editor, .editor-group").querySelector("input");
       focusTarget.focus();
     }
   });
@@ -415,28 +724,20 @@ function applySettings(result) {
   for (const [key, value] of Object.entries(result))
     if (form.elements[key]) form.elements[key].value = value;
 }
+
 if (page === "settings") {
-  document.querySelector("#test-notification").addEventListener("click", async (event) => {
-    if (busy) return;
-    const url = form.elements.notify_url.value,
-      button = event.currentTarget;
-    busy = true;
-    form.querySelector("fieldset").disabled = true;
-    button.textContent = "发送中…";
-    // Keep the saved snapshot intact when temporarily disabling controls.
-    form.querySelector(".save").disabled = true;
+  document.querySelector("#test-notification").addEventListener("click", async () => {
+    const url = form.elements.notify_url.value;
+    if (!formController.send("TEST_START")) return;
     try {
       await api("/test-notification", "POST", {
-        notify_url: url
+        notify_url: url,
       });
       feedback("已发送");
     } catch (error) {
       feedback(error.message, true);
     } finally {
-      busy = false;
-      form.querySelector("fieldset").disabled = false;
-      button.textContent = "测试通知";
-      sync();
+      formController.send("TEST_DONE");
     }
   });
   document.querySelector("#export").addEventListener("click", async () => {
@@ -444,7 +745,7 @@ if (page === "settings") {
       const data = await api("/configuration"),
         url = URL.createObjectURL(
           new Blob([JSON.stringify(data, null, 2)], {
-            type: "application/json"
+            type: "application/json",
           }),
         );
       const link = document.createElement("a");
@@ -461,7 +762,7 @@ if (page === "settings") {
   input.addEventListener("change", async () => {
     const file = input.files[0];
     input.value = "";
-    if (!file || busy) return;
+    if (!file || formController.isBusy()) return;
     let value;
     try {
       if (file.size > 2 * 1024 * 1024) throw new Error();
@@ -480,24 +781,18 @@ if (page === "settings") {
       ))
     )
       return;
-    busy = true;
-    form.querySelector("fieldset").disabled = true;
-    form.querySelector(".save").disabled = true;
+    if (!formController.send("IMPORT_START")) return;
     try {
       applySettings(await api("/configuration", "PUT", value));
-      form.querySelector("fieldset").disabled = false;
-      saved = snapshot();
-      form.querySelector(".error").hidden = true;
+      formController.send("IMPORT_SUCCESS", { saved: snapshot() });
       feedback("配置已导入并生效");
     } catch (error) {
+      formController.send("IMPORT_FAIL");
       feedback(error.message, true);
-    } finally {
-      busy = false;
-      form.querySelector("fieldset").disabled = false;
-      sync();
     }
   });
 }
+
 if (page === "home") {
   function formatMoney() {
     for (const element of document.querySelectorAll("[data-money]")) {
@@ -507,7 +802,7 @@ if (page === "home") {
       element.textContent = new Intl.NumberFormat("zh-CN", {
         style: "currency",
         currency,
-        notation: compact ? "compact" : "standard"
+        notation: compact ? "compact" : "standard",
       }).format(value);
     }
   }
@@ -518,79 +813,159 @@ if (page === "home") {
       if (!Number.isNaN(value.valueOf())) time.textContent = value.toLocaleString("zh-CN");
     }
   }
+
+  function controlKey(control) {
+    return `${control.dataset.id}:${control.dataset.payment}:${control.dataset.renewal}`;
+  }
+
+  function renderDashboard(state, ctx) {
+    const root = document.querySelector("#dashboard");
+    if (!root) return;
+    const toggling = state === "toggling";
+    root.dataset.dashboardState = state;
+    root.dataset.syncState = ctx.syncState;
+    root.setAttribute("aria-busy", String(state !== "idle"));
+    root.querySelectorAll(".renew").forEach((control) => {
+      control.disabled = toggling;
+      if (toggling && ctx.activeKey && controlKey(control) === ctx.activeKey) {
+        control.setAttribute("aria-busy", "true");
+      } else {
+        control.removeAttribute("aria-busy");
+      }
+    });
+  }
+
+  const dashboardMachine = createMachine({
+    initial: "idle",
+    context: { syncState: "fresh", activeKey: null },
+    transitions: {
+      idle: {
+        REFRESH_START: "refreshing",
+        TOGGLE_START: (ctx, payload) => {
+          ctx.activeKey = payload.activeKey;
+          return "toggling";
+        },
+      },
+      refreshing: {
+        REFRESH_OK: (ctx) => {
+          ctx.syncState = "fresh";
+          return "idle";
+        },
+        REFRESH_FAIL: (ctx) => {
+          ctx.syncState = "stale";
+          return "idle";
+        },
+        TOGGLE_START: (ctx, payload) => {
+          ctx.activeKey = payload.activeKey;
+          return "toggling";
+        },
+      },
+      toggling: {
+        REFRESH_OK: (ctx) => {
+          ctx.syncState = "fresh";
+          return "toggling";
+        },
+        REFRESH_FAIL: (ctx) => {
+          ctx.syncState = "stale";
+          return "toggling";
+        },
+        TOGGLE_DONE: (ctx) => {
+          ctx.activeKey = null;
+          return "idle";
+        },
+      },
+    },
+    onTransition: renderDashboard,
+  });
+
   let lastMarkup = null;
   let refreshing = null,
-    pending = false,
     timer;
+
   async function refresh() {
     if (refreshing) return refreshing;
+    dashboardMachine.send("REFRESH_START");
     refreshing = (async () => {
-      const response = await fetch("/", {
-        headers: {
-          "X-Barque-Fragment": "dashboard"
-        },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (response.status === 401) {
-        requireLogin();
-        throw new Error("请重新登录");
+      try {
+        const response = await fetch("/", {
+          headers: {
+            "X-Barque-Fragment": "dashboard",
+          },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (response.status === 401) {
+          requireLogin();
+          throw new ApiError("请重新登录", 401, "unauthorized");
+        }
+        if (!response.ok) throw new Error("无法加载订阅，请刷新后重试");
+        const markup = await response.text();
+        if (markup !== lastMarkup) {
+          const doc = new DOMParser().parseFromString(markup, "text/html"),
+            next = doc.querySelector("#dashboard");
+          if (!next) {
+            requireLogin();
+            throw new ApiError("请重新登录", 401, "unauthorized");
+          }
+          const scroll = window.scrollY;
+          const focused = document.activeElement?.closest(".renew")?.dataset;
+          document.querySelector("#dashboard").replaceWith(next);
+          renderDashboard(dashboardMachine.state, dashboardMachine.context);
+          times();
+          formatMoney();
+          if (focused) {
+            [...document.querySelectorAll(".renew")]
+              .find(
+                (control) =>
+                  control.dataset.id === focused.id &&
+                  control.dataset.payment === focused.payment &&
+                  control.dataset.renewal === focused.renewal,
+              )
+              ?.focus({ preventScroll: true });
+          }
+          window.scrollTo({
+            top: scroll,
+            behavior: "instant",
+          });
+          lastMarkup = markup;
+        }
+        dashboardMachine.send("REFRESH_OK");
+      } catch (error) {
+        dashboardMachine.send("REFRESH_FAIL");
+        throw error;
       }
-      if (!response.ok) throw new Error("无法加载订阅，请刷新后重试");
-      const markup = await response.text();
-      if (markup === lastMarkup) return;
-      const doc = new DOMParser().parseFromString(markup, "text/html"),
-        next = doc.querySelector("#dashboard");
-      if (!next) {
-        requireLogin();
-        throw new Error("请重新登录");
-      }
-      const scroll = window.scrollY;
-      const focused = document.activeElement?.closest(".renew")?.dataset;
-      document.querySelector("#dashboard").replaceWith(next);
-      document.querySelectorAll(".renew").forEach((control) => {
-        control.disabled = pending;
-      });
-      times();
-      formatMoney();
-      if (focused) {
-        [...document.querySelectorAll(".renew")]
-          .find((control) => control.dataset.id === focused.id &&
-            control.dataset.payment === focused.payment &&
-            control.dataset.renewal === focused.renewal)?.focus({ preventScroll: true });
-      }
-      window.scrollTo({
-        top: scroll,
-        behavior: "instant"
-      });
-      lastMarkup = markup;
     })().finally(() => {
       refreshing = null;
     });
     return refreshing;
   }
+
   times();
   formatMoney();
+  renderDashboard(dashboardMachine.state, dashboardMachine.context);
+
   document.addEventListener("click", async (event) => {
     const button = event.target.closest(".renew");
-    if (!button || pending) return;
+    if (!button || dashboardMachine.state === "toggling") return;
     const original = {
       id: button.dataset.id,
       payment: button.dataset.payment,
       renewal: button.dataset.renewal,
       pressed: button.getAttribute("aria-pressed"),
     };
+    const activeKey = controlKey(button);
     let completed = false;
-    pending = true;
-    document.querySelectorAll(".renew").forEach((control) => {
-      control.disabled = true;
-    });
+    if (!dashboardMachine.send("TOGGLE_START", { activeKey })) return;
     try {
       if (refreshing) await refreshing.catch(() => {});
-      const current = [...document.querySelectorAll(".renew")]
-        .find((control) => control.dataset.id === original.id);
-      if (!current || current.dataset.payment !== original.payment ||
+      const current = [...document.querySelectorAll(".renew")].find(
+        (control) => control.dataset.id === original.id,
+      );
+      if (
+        !current ||
+        current.dataset.payment !== original.payment ||
         current.dataset.renewal !== original.renewal ||
-        current.getAttribute("aria-pressed") !== original.pressed) {
+        current.getAttribute("aria-pressed") !== original.pressed
+      ) {
         throw new Error("订阅状态已更新，请重新操作");
       }
       await api("/renewal-status", "PUT", {
@@ -605,20 +980,17 @@ if (page === "home") {
     } catch (error) {
       feedback(error.message, true);
     } finally {
-      pending = false;
-      document.querySelectorAll(".renew").forEach((control) => {
-        control.disabled = false;
-        if (completed && control.dataset.id === original.id &&
-          control.dataset.payment === original.payment &&
-          control.dataset.renewal === original.renewal) {
-          control.focus({ preventScroll: true });
-        }
-      });
+      dashboardMachine.send("TOGGLE_DONE");
+      if (completed) {
+        [...document.querySelectorAll(".renew")]
+          .find((control) => controlKey(control) === activeKey)
+          ?.focus({ preventScroll: true });
+      }
     }
   });
 
   function schedule() {
-    if (document.hidden || pending) return;
+    if (document.hidden || dashboardMachine.state === "toggling") return;
     clearTimeout(timer);
     timer = setTimeout(() => refresh().catch(() => {}), 100);
   }

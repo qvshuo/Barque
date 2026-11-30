@@ -322,6 +322,92 @@ class WebTests(unittest.TestCase):
         self.assertNotIn('id="dashboard"', anonymous.text)
         self.assertEqual(anonymous.headers["Cache-Control"], "no-store")
 
+    def test_structured_error_codes_rate_limit_and_observable_dom_states(self):
+        # Unauthenticated session endpoint keeps exact payload contract.
+        anonymous = self.app.test_client()
+        self.assertEqual(anonymous.get("/api/auth/session").json, {"authenticated": False})
+        unauth = anonymous.get("/api/settings")
+        self.assertEqual(unauth.status_code, 401)
+        self.assertEqual(unauth.json["code"], "unauthorized")
+
+        forbidden = self.client.put("/api/settings", json={})
+        self.assertEqual(forbidden.status_code, 403)
+        self.assertEqual(forbidden.json["code"], "forbidden")
+
+        bad_setting = self.client.put("/api/settings", json={"timezone": ""}, headers=self.headers)
+        self.assertEqual(bad_setting.status_code, 400)
+        self.assertEqual(bad_setting.json["code"], "validation_error")
+
+        groups = self.db.get_subscription_groups()
+        groups["revision"] = "0" * 64
+        conflict = self.client.put("/api/subscription-groups", json=groups, headers=self.headers)
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json["code"], "revision_conflict")
+
+        with patch("app.web.send_bark_notification", return_value=False):
+            bark_fail = self.client.post(
+                "/api/test-notification",
+                json={"notify_url": "https://example.com/key"},
+                headers=self.headers,
+            )
+            self.assertEqual(bark_fail.status_code, 502)
+            self.assertEqual(bark_fail.json["code"], "notification_failed")
+
+        # Rate limiting computes real remaining Retry-After seconds.
+        with patch("app.auth.time.time", side_effect=[1000 + i for i in range(11)]):
+            for _ in range(10):
+                wrong = anonymous.post(
+                    "/api/auth/login", json={"password": "wrong"}, headers=self.headers
+                )
+                self.assertEqual(wrong.status_code, 401)
+                self.assertEqual(wrong.json["code"], "invalid_credentials")
+            limited = anonymous.post(
+                "/api/auth/login", json={"password": "wrong"}, headers=self.headers
+            )
+            self.assertEqual(limited.status_code, 429)
+            self.assertEqual(limited.json["code"], "rate_limited")
+            self.assertEqual(limited.headers["Retry-After"], "50")
+
+        # SSR pages expose observable state attributes and contextual reauth cancel label.
+        login_html = anonymous.get("/").text
+        self.assertIn('data-auth-state="unauthenticated"', login_html)
+        self.assertIn('data-form-state="idle"', login_html)
+
+        groups = self.db.get_subscription_groups()
+        groups["categories"] = [
+            {
+                "name": "外币",
+                "subscriptions": [
+                    {
+                        "id": "b" * 32,
+                        "name": "测试外币",
+                        "category": "外币",
+                        "billing_cycle": "month",
+                        "payment_date": "2024-01-31",
+                        "amount": 10,
+                        "currency": "ZZZ",
+                        "notify_enabled": True,
+                    }
+                ],
+            }
+        ]
+        self.db.save_subscription_groups(groups)
+        home_html = self.get("/").text
+        self.assertIn('data-auth-state="authenticated"', home_html)
+        self.assertIn('data-dashboard-state="idle"', home_html)
+        self.assertIn('data-sync-state="fresh"', home_html)
+        self.assertIn('data-cycle-state="', home_html)
+        self.assertIn('data-rate-status="unsupported"', home_html)
+        self.assertIn("稍后登录", home_html)
+
+        subs_html = self.get("/?page=subscriptions").text
+        self.assertIn('data-form-state="clean"', subs_html)
+        self.assertIn("继续编辑", subs_html)
+
+        settings_html = self.get("/?page=settings").text
+        self.assertIn('data-form-state="clean"', settings_html)
+        self.assertIn("继续编辑", settings_html)
+
 
 if __name__ == "__main__":
     unittest.main()

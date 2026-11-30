@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import date, datetime
+from enum import StrEnum
 from sys import float_info
 from zoneinfo import ZoneInfo
 
@@ -24,8 +25,28 @@ DEFAULT_CACHE = {
 }
 
 
+class RateStatus(StrEnum):
+    """Availability status of a currency's CNY conversion rate."""
+
+    BASE = "base"
+    AVAILABLE = "available"
+    UNSUPPORTED = "unsupported"
+    PENDING = "pending"
+
+
 def valid_rate(value) -> bool:
     return type(value) in (int, float) and 0 < value <= float_info.max
+
+
+def resolve_rate_status(currency: str, rates_cache: dict | None = None) -> RateStatus:
+    """Determine whether a currency is base CNY, available, pending sync, or unsupported."""
+    code = currency.upper()
+    if code == "CNY":
+        return RateStatus.BASE
+    if code not in DEFAULT_CURRENCIES:
+        return RateStatus.UNSUPPORTED
+    rate = (rates_cache or {}).get("rates", {}).get(code)
+    return RateStatus.AVAILABLE if valid_rate(rate) else RateStatus.PENDING
 
 
 class ExchangeService:
@@ -94,6 +115,10 @@ class ExchangeService:
         return all(
             currency == "CNY" or valid_rate(rates.get(currency)) for currency in required_currencies
         )
+
+    def rate_status(self, currency: str, rates_cache: dict | None = None) -> RateStatus:
+        cache = rates_cache if rates_cache is not None else self.load_rates()
+        return resolve_rate_status(currency, cache)
 
     def amount_to_cny(
         self, amount: float, currency: str, rates_cache: dict | None = None

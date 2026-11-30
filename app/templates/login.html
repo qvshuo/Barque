@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block content %}
-  <form id="login-form" method="post" action="{{ url_for('login') }}">
+  <form id="login-form" method="post" action="{{ url_for('login') }}" data-form-state="idle" aria-busy="false">
     <input class="input"
            id="access-password"
            name="password"

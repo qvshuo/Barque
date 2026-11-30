@@ -1,4 +1,4 @@
-<div id="dashboard">
+<div id="dashboard" data-dashboard-state="idle" data-sync-state="fresh" aria-busy="false">
   <div class="summary">
     {% for label,value in [('订阅',dashboard.summary.total_subscription_count),('即将到期',dashboard.summary.expiring_subscription_count),('本月待付',dashboard.summary.monthly_due_cny),('年支出',dashboard.summary.yearly_estimated_cny)] %}
       <div class="card">
@@ -27,9 +27,7 @@
       </div>
       <div class="cards">
         {% for item in group.subscription_items %}
-          {% set paid = item.button_state.status_kind == 'renewed' %}
-          {% set state = 'paid' if paid else 'urgent' if item.days_left == 0 else 'soon' if item.button_state.status_kind == 'renewal_pending' else 'normal' %}
-          <article class="card subscription">
+          <article class="card subscription" data-cycle-state="{{ item.cycle_state }}">
             <header class="row">
               <h3>{{ item.name }}</h3>
               <span class="muted"
@@ -58,23 +56,28 @@
               <span class="muted">{{ item.renewal_date }}</span>
               <span>{{ '今天到期' if item.days_left == 0 else (item.days_left|string + ' 天后到期') }}</span>
             </div>
-            <progress class="{{ state }}"
-                      value="{{ 100 if item.days_left == 0 else item.progress_percent }}"
+            <progress class="{{ item.cycle_state }}"
+                      value="{{ item.visual_progress_percent }}"
                       max="100"
                       aria-label="{{ item.name }} 账期进度"
-                      aria-valuetext="{{ '已付费，不再提醒' if paid else '今天到期' if item.days_left == 0 else '即将到期' if state == 'soon' else '正常账期' }}；账期进度 {{ 100 if item.days_left == 0 else item.progress_percent }}%">
+                      aria-valuetext="{{ item.button_state.progress_valuetext }}；账期进度 {{ item.visual_progress_percent }}%">
             </progress>
             <footer class="row muted">
               {% if item.currency != "CNY" %}
-                <span>{{ '汇率待更新' if item.amount_cny is none else '约 ' + (item.amount_cny|money) }}</span>
+                {% if item.amount_cny is none %}
+                  <span data-rate-status="{{ item.rate_status }}"
+                        title="{{ '汇率源暂不支持该币种换算' if item.rate_status == 'unsupported' else '将在下次后台同步时更新汇率' }}">汇率待更新</span>
+                {% else %}
+                  <span data-rate-status="{{ item.rate_status }}">约 {{ item.amount_cny|money }}</span>
+                {% endif %}
               {% endif %}
               <button class="renew"
                       data-id="{{ item.subscription_id }}"
                       data-payment="{{ item.payment_date }}"
                       data-renewal="{{ item.renewal_date }}"
-                      aria-pressed="{{ 'true' if paid else 'false' }}"
-                      aria-label="{{ item.name }}：{{ '已付，点击撤销' if paid else '标记已付' }}"
-                      title="{{ '点击撤销本期续费' if paid else '标记后，本期不再提醒' }}">{{ '已付' if paid else '标记已付' }}</button>
+                      aria-pressed="{{ 'true' if item.cycle_state == 'paid' else 'false' }}"
+                      aria-label="{{ item.name }}：{{ item.button_state.action_aria_label }}"
+                      title="{{ item.button_state.action_title }}">{{ item.button_state.action_label }}</button>
             </footer>
           </article>
         {% endfor %}

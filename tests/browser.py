@@ -404,6 +404,7 @@ class BrowserTests(unittest.TestCase):
         groups["categories"][0]["subscriptions"][0]["name"] = "其他窗口"
         self.assertTrue(self.api.put("/api/subscription-groups", headers=HEADERS, data=groups).ok)
         page.get_by_role("button", name="保存", exact=True).click()
+        expect(page.locator("#management")).to_have_attribute("data-form-state", "conflict")
         reload = page.get_by_role("button", name="重新加载", exact=True)
         expect(reload).to_be_visible()
         expect(reload).to_have_class("btn reload")
@@ -719,6 +720,76 @@ class BrowserTests(unittest.TestCase):
         expect(dialog.get_by_role("button", name="继续编辑", exact=True)).to_be_focused()
         self.page.keyboard.press("Escape")
         expect(dialog).not_to_have_attribute("open", "")
+
+    def test_observable_state_machines_across_pages(self):
+        page = self.page
+        expect(page.locator("body")).to_have_attribute("data-auth-state", "authenticated")
+        expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+
+        # Failed post-write refresh marks sync state stale without breaking recovery.
+        refreshes = []
+
+        def stale_once(route):
+            refreshes.append(route.request.url)
+            if len(refreshes) == 1:
+                route.fulfill(status=503, body="offline")
+            else:
+                route.continue_()
+
+        page.route("**/", stale_once)
+        page.get_by_role("button", name="订阅1：标记已付", exact=True).click()
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "stale")
+        expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
+        page.evaluate("dispatchEvent(new Event('focus'))")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+        expect(page.locator("article.subscription").first).to_have_attribute(
+            "data-cycle-state", "paid"
+        )
+        page.unroute("**/", stale_once)
+
+        # Subscriptions validation error stays in error state (no reload button) and clears on edit.
+        self.navigate("订阅")
+        form = page.locator("#management")
+        expect(form).to_have_attribute("data-form-state", "clean")
+        page.get_by_label("名称", exact=True).first.fill("本地草稿")
+        expect(form).to_have_attribute("data-form-state", "dirty")
+        page.route(
+            "**/api/subscription-groups",
+            lambda route: route.fulfill(
+                status=400, json={"error": "校验失败", "code": "validation_error"}
+            ),
+        )
+        page.get_by_role("button", name="保存", exact=True).click()
+        expect(form).to_have_attribute("data-form-state", "error")
+        expect(page.get_by_text("校验失败", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="重新加载", exact=True)).to_be_hidden()
+        page.unroute("**/api/subscription-groups")
+        page.get_by_label("名称", exact=True).first.fill("订阅1")
+        expect(form).to_have_attribute("data-form-state", "clean")
+        expect(page.get_by_text("校验失败", exact=True)).to_be_hidden()
+
+        # Expired session error clears after reauthentication on form page.
+        self.navigate("设置")
+        settings_form = page.locator("#settings-form")
+        expect(settings_form).to_have_attribute("data-form-state", "clean")
+        page.get_by_label("时区", exact=True).fill("UTC")
+        expect(settings_form).to_have_attribute("data-form-state", "dirty")
+        expect(page.locator("#import")).to_be_disabled()
+        expect(page.locator("#import")).to_have_attribute("title", "请先保存或放弃当前未保存的更改")
+        self.context.clear_cookies()
+        page.get_by_role("button", name="保存", exact=True).click()
+        expect(page.locator("body")).to_have_attribute("data-auth-state", "prompting")
+        expect(settings_form).to_have_attribute("data-form-state", "error")
+        dialog = page.locator("#reauth")
+        dialog.get_by_label("重新登录密码", exact=True).fill(PASSWORD)
+        dialog.get_by_role("button", name="登录", exact=True).click()
+        expect(page.locator("body")).to_have_attribute("data-auth-state", "authenticated")
+        expect(settings_form).to_have_attribute("data-form-state", "dirty")
+        expect(page.get_by_text("请重新登录后保存", exact=True)).to_be_hidden()
+        self.save()
+        expect(settings_form).to_have_attribute("data-form-state", "clean")
+        expect(page.locator("#import")).to_have_attribute("title", "")
 
 
 if __name__ == "__main__":

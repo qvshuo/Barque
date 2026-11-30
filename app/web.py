@@ -10,7 +10,7 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template, request, send_from_directory, url_for
 from werkzeug.exceptions import HTTPException
 
-from app.auth import COOKIE_NAME, SESSION_SECONDS, Authentication
+from app.auth import COOKIE_NAME, SESSION_SECONDS, Authentication, RateLimitError
 from app.bark import send_bark_notification
 from app.config import validate_settings
 from app.currencies import DEFAULT_CURRENCIES
@@ -88,9 +88,9 @@ def create_app(
             # JSON plus a custom header requires a same-origin request or a CORS preflight.
             # No cross-origin requests are enabled by this service.
             if request.headers.get("X-Barque-Request") != "1" or not request.is_json:
-                return jsonify(error="请求必须来自 Barque 界面并使用 JSON"), 403
+                return jsonify(error="请求必须来自 Barque 界面并使用 JSON", code="forbidden"), 403
             if request.headers.get("Sec-Fetch-Site") == "cross-site":
-                return jsonify(error="不允许跨站修改"), 403
+                return jsonify(error="不允许跨站修改", code="forbidden"), 403
 
     @app.before_request
     def require_password():
@@ -99,21 +99,21 @@ def create_app(
         if request.endpoint not in public and not auth.authenticated(
             request.cookies.get(COOKIE_NAME)
         ):
-            return jsonify(error="请先输入访问密码"), 401
+            return jsonify(error="请先输入访问密码", code="unauthorized"), 401
 
     @app.errorhandler(ValueError)
     def invalid(error):
-        return jsonify(error=str(error)), 400
+        return jsonify(error=str(error), code="validation_error"), 400
 
     @app.errorhandler(SubscriptionConflictError)
     def subscription_conflict(error):
-        return jsonify(error=str(error)), 409
+        return jsonify(error=str(error), code="revision_conflict"), 409
 
     @app.errorhandler(HTTPException)
     def http_error(error):
         if request.endpoint == "index":
             return render_template("error.html", page="error"), error.code
-        return jsonify(error=error.description), error.code
+        return jsonify(error=error.description, code=f"http_{error.code}"), error.code
 
     def body():
         value = request.get_json()
@@ -142,12 +142,12 @@ def create_app(
     def login():
         try:
             token = auth.login(body().get("password"))
-        except PermissionError as exc:
-            response = jsonify(error=str(exc))
-            response.headers["Retry-After"] = "60"
+        except (RateLimitError, PermissionError) as exc:
+            response = jsonify(error=str(exc), code="rate_limited")
+            response.headers["Retry-After"] = str(getattr(exc, "retry_after", 60))
             return response, 429
         if token is None:
-            return jsonify(error="密码不正确"), 401
+            return jsonify(error="密码不正确", code="invalid_credentials"), 401
         return session_response(token)
 
     @app.post("/api/auth/logout")
@@ -234,7 +234,9 @@ def create_app(
         if not send_bark_notification(
             settings.notify_url, "Barque 测试通知", "通知配置成功，订阅续费提醒将在到期前发送。"
         ):
-            return jsonify(error="发送失败，请检查 Bark 地址和网络连接"), 502
+            return jsonify(
+                error="发送失败，请检查 Bark 地址和网络连接", code="notification_failed"
+            ), 502
         return jsonify(message="测试通知已发送")
 
     @app.get("/health")
@@ -348,7 +350,7 @@ def create_app(
             and not (compressible and encodings["gzip"] > 0)
         ):
             response.close()
-            response = jsonify(error="不支持请求的内容编码")
+            response = jsonify(error="不支持请求的内容编码", code="not_acceptable")
             response.status_code = 406
             response.headers["Cache-Control"] = "no-store"
             compressible = True
