@@ -26,6 +26,7 @@ class WebTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.db = Database(Path(directory.name))
+        self.addCleanup(self.db.close)
         self.scheduler = Scheduler(self.db)
         self.app = create_app(self.db, self.scheduler, initial_password="test-password")
         self.client = self.app.test_client()
@@ -257,7 +258,7 @@ class WebTests(unittest.TestCase):
             self.assertNotIn("Content-Encoding", response.headers)
 
     def test_binary_no_gzip_error_no_cache_traversal_and_integrity(self):
-        for path in ["/logo.png", "/favicon.ico", "/apple-touch-icon.png", "/assets/logo.webp"]:
+        for path in ["/favicon.ico", "/apple-touch-icon.png", "/assets/logo.webp"]:
             response = self.get(path, headers={"Accept-Encoding": "gzip"})
             self.assertEqual(response.status_code, 200)
             self.assertNotIn("Content-Encoding", response.headers)
@@ -407,6 +408,125 @@ class WebTests(unittest.TestCase):
         settings_html = self.get("/?page=settings").text
         self.assertIn('data-form-state="clean"', settings_html)
         self.assertIn("继续编辑", settings_html)
+
+    def test_fragment_etag_304_single_rtt_renewal_and_session_cache(self):
+        first = self.get("/", headers={"X-Barque-Fragment": "dashboard"})
+        self.assertEqual(first.status_code, 200)
+        etag = first.headers.get("ETag")
+        self.assertTrue(etag)
+
+        cached = self.get("/", headers={"X-Barque-Fragment": "dashboard", "If-None-Match": etag})
+        self.assertEqual(cached.status_code, 304)
+        self.assertEqual(cached.data, b"")
+        self.assertEqual(cached.headers.get("ETag"), etag)
+        self.assertEqual(cached.headers["Cache-Control"], "no-store")
+
+        groups = self.db.get_subscription_groups()
+        groups["categories"] = [
+            {
+                "name": "软件",
+                "subscriptions": [
+                    {
+                        "id": "c" * 32,
+                        "name": "单次往返测试",
+                        "category": "软件",
+                        "billing_cycle": "month",
+                        "payment_date": "2024-01-31",
+                        "amount": 25,
+                        "currency": "CNY",
+                        "notify_enabled": True,
+                    }
+                ],
+            }
+        ]
+        self.db.save_subscription_groups(groups)
+        updated_frag = self.get(
+            "/", headers={"X-Barque-Fragment": "dashboard", "If-None-Match": etag}
+        )
+        self.assertEqual(updated_frag.status_code, 200)
+        etag2 = updated_frag.headers.get("ETag")
+        self.assertNotEqual(etag2, etag)
+
+        item = self.scheduler.get_dashboard()["category_groups"][0]["subscription_items"][0]
+        toggle = self.client.put(
+            "/api/renewal-status",
+            json={
+                "subscription_id": item["subscription_id"],
+                "payment_date": item["payment_date"],
+                "renewal_date": item["renewal_date"],
+                "renewed": True,
+            },
+            headers=self.headers,
+        )
+        self.assertEqual(toggle.status_code, 200)
+        payload = toggle.json
+        self.assertTrue(payload["renewed"])
+        self.assertEqual(payload["cycle_state"], "paid")
+        self.assertIn("summary", payload)
+        self.assertEqual(payload["summary"]["expiring_subscription_count"], 0)
+        self.assertEqual(payload["monthly_due_cny_formatted"], "¥0.00")
+        self.assertTrue(payload["dashboard_etag"])
+        self.assertEqual(payload["previous_etag"], etag2)
+        self.assertNotEqual(payload["dashboard_etag"], etag2)
+
+        # Logout must immediately evict session cache, while /health remains public.
+        self.assertEqual(self.get("/api/auth/session").json, {"authenticated": True})
+        self.assertEqual(
+            self.client.post("/api/auth/logout", json={}, headers=self.headers).status_code, 200
+        )
+        self.assertEqual(self.get("/api/auth/session").json, {"authenticated": False})
+        self.assertEqual(self.get("/api/settings").status_code, 401)
+        health = self.get("/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json, {"status": "ok"})
+
+    def test_home_render_and_gzip_cache_by_etag(self):
+        with patch.object(
+            self.scheduler, "get_dashboard", wraps=self.scheduler.get_dashboard
+        ) as build:
+            page_identity = self.get("/", headers={"Accept-Encoding": "identity"})
+            page_gzip = self.get("/", headers={"Accept-Encoding": "gzip"})
+            page_head = self.client.head("/")
+            self.assertEqual(page_identity.status_code, 200)
+            self.assertEqual(page_gzip.status_code, 200)
+            self.assertEqual(page_head.status_code, 200)
+            self.assertEqual(page_gzip.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(page_gzip.data), page_identity.data)
+            self.assertEqual(build.call_count, 1)
+
+            frag_gzip = self.get(
+                "/", headers={"X-Barque-Fragment": "dashboard", "Accept-Encoding": "gzip"}
+            )
+            frag_identity = self.get(
+                "/", headers={"X-Barque-Fragment": "dashboard", "Accept-Encoding": "identity"}
+            )
+            self.assertEqual(frag_gzip.status_code, 200)
+            self.assertEqual(frag_identity.status_code, 200)
+            self.assertEqual(gzip.decompress(frag_gzip.data), frag_identity.data)
+            self.assertEqual(build.call_count, 2)
+
+            groups = self.db.get_subscription_groups()
+            groups["categories"] = [
+                {
+                    "name": "缓存",
+                    "subscriptions": [
+                        {
+                            "id": "d" * 32,
+                            "name": "新订阅",
+                            "category": "缓存",
+                            "billing_cycle": "month",
+                            "payment_date": "2024-01-31",
+                            "amount": 10,
+                            "currency": "CNY",
+                            "notify_enabled": True,
+                        }
+                    ],
+                }
+            ]
+            self.db.save_subscription_groups(groups)
+            updated = self.get("/", headers={"Accept-Encoding": "identity"})
+            self.assertIn("新订阅", updated.get_data(as_text=True))
+            self.assertEqual(build.call_count, 3)
 
 
 if __name__ == "__main__":

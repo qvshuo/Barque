@@ -9,7 +9,12 @@
           {{ group(entry) }}
         {% endfor %}
       </div>
-      <button class="btn" data-variant="outline" type="button" data-action="add-group">＋ 添加分类</button>
+      <button class="btn" data-variant="outline" type="button" data-action="add-group">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+        添加分类
+      </button>
     </fieldset>
     {{ savebar() }}
   </form>

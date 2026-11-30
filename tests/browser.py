@@ -44,6 +44,7 @@ class BrowserTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join()
+        cls.database.close()
         cls.directory.cleanup()
 
     def setUp(self):
@@ -62,7 +63,7 @@ class BrowserTests(unittest.TestCase):
         )
         for group in self.scheduler.get_dashboard(self.database.get_config())["category_groups"]:
             for item in group["subscription_items"]:
-                if item["button_state"]["status_kind"] == "renewed":
+                if item["cycle_state"] == "paid":
                     self.assertTrue(
                         self.api.put(
                             "/api/renewal-status",
@@ -536,8 +537,8 @@ class BrowserTests(unittest.TestCase):
         self.assertNotEqual(
             self.scheduler.get_dashboard(self.database.get_config())["category_groups"][0][
                 "subscription_items"
-            ][0]["button_state"]["status_kind"],
-            "renewed",
+            ][0]["cycle_state"],
+            "paid",
         )
         pending[0].fulfill(response=pending[0].fetch())
         expect(
@@ -609,22 +610,28 @@ class BrowserTests(unittest.TestCase):
         page.route("**/", refresh)
         button = page.get_by_role("button", name="订阅1：标记已付", exact=True)
         button.click()
-        expect(button).to_be_enabled()
-        expect(button).to_be_focused()
+        paid = page.get_by_role("button", name="订阅1：已付，点击撤销", exact=True)
+        expect(paid).to_be_enabled()
+        expect(paid).to_be_focused()
         expect(page.locator("#feedback")).to_be_hidden()
         self.assertEqual(len(writes), 1)
+        self.assertEqual(len(refreshes), 0)
         self.assertTrue(writes[0]["renewed"])
         self.assertEqual(
             self.scheduler.get_dashboard(self.database.get_config())["category_groups"][0][
                 "subscription_items"
-            ][0]["button_state"]["status_kind"],
-            "renewed",
+            ][0]["cycle_state"],
+            "paid",
         )
         page.evaluate("dispatchEvent(new Event('focus'))")
-        paid = page.get_by_role("button", name="订阅1：已付，点击撤销", exact=True)
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "stale")
         expect(paid).to_be_visible()
         expect(paid).to_be_focused()
         expect(page.locator("#feedback")).to_be_hidden()
+        page.evaluate("dispatchEvent(new Event('focus'))")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+        expect(paid).to_be_visible()
+        expect(paid).to_be_focused()
         self.assertEqual(len(writes), 1)
 
     def test_background_refresh_focus_matches_billing_period(self):
@@ -727,26 +734,31 @@ class BrowserTests(unittest.TestCase):
         expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
         expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
 
-        # Failed post-write refresh marks sync state stale without breaking recovery.
-        refreshes = []
+        # 1-RTT renewal update + background 503 stale -> 304 fresh recovery.
+        statuses = []
 
-        def stale_once(route):
-            refreshes.append(route.request.url)
-            if len(refreshes) == 1:
+        def stale_then_304(route):
+            if len(statuses) == 0:
+                statuses.append(503)
                 route.fulfill(status=503, body="offline")
             else:
-                route.continue_()
+                resp = route.fetch()
+                statuses.append(resp.status)
+                route.fulfill(response=resp)
 
-        page.route("**/", stale_once)
+        page.route("**/", stale_then_304)
         page.get_by_role("button", name="订阅1：标记已付", exact=True).click()
-        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "stale")
-        expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
-        page.evaluate("dispatchEvent(new Event('focus'))")
-        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
         expect(page.locator("article.subscription").first).to_have_attribute(
             "data-cycle-state", "paid"
         )
-        page.unroute("**/", stale_once)
+        expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+        page.evaluate("dispatchEvent(new Event('focus'))")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "stale")
+        page.evaluate("dispatchEvent(new Event('focus'))")
+        expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+        self.assertEqual(statuses, [503, 304])
+        page.unroute("**/", stale_then_304)
 
         # Subscriptions validation error stays in error state (no reload button) and clears on edit.
         self.navigate("订阅")
@@ -790,6 +802,34 @@ class BrowserTests(unittest.TestCase):
         self.save()
         expect(settings_form).to_have_attribute("data-form-state", "clean")
         expect(page.locator("#import")).to_have_attribute("title", "")
+
+    def test_multi_tab_renewal_detects_concurrent_edit_and_syncs(self):
+        page = self.page
+        initial_etag = page.locator("#dashboard").get_attribute("data-etag")
+        self.assertTrue(initial_etag)
+
+        # Simulate another tab adding a subscription before this tab refreshes.
+        groups = self.api.get("/api/subscription-groups").json()
+        groups["categories"][0]["subscriptions"].append(
+            {
+                "id": "e" * 32,
+                "name": "并发新增",
+                "category": groups["categories"][0]["name"],
+                "billing_cycle": "month",
+                "payment_date": groups["categories"][0]["subscriptions"][0]["payment_date"],
+                "amount": 19,
+                "currency": "CNY",
+                "notify_enabled": True,
+            }
+        )
+        self.assertTrue(self.api.put("/api/subscription-groups", headers=HEADERS, data=groups).ok)
+
+        page.get_by_role("button", name="订阅1：标记已付", exact=True).click()
+        expect(page.get_by_role("heading", name="并发新增", exact=True)).to_be_visible()
+        expect(page.locator("article.subscription").first).to_have_attribute(
+            "data-cycle-state", "paid"
+        )
+        self.assertNotEqual(page.locator("#dashboard").get_attribute("data-etag"), initial_etag)
 
 
 if __name__ == "__main__":

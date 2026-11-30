@@ -50,6 +50,7 @@ def main() -> None:
     finally:
         scheduler.stop()
         server.close()
+        database.close()
 
 
 if __name__ == "__main__":

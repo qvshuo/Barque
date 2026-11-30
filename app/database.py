@@ -1,14 +1,15 @@
-"""SQLite persistence. Each operation owns its connection and transaction."""
+"""SQLite persistence with thread-local pooling and single-snapshot read caching."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import sqlite3
+import threading
 import time
+import weakref
 from contextlib import contextmanager
-from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 
@@ -36,9 +37,56 @@ class NotificationStatus(StrEnum):
 
 NOTIFICATION_LEASE_SECONDS = 300
 NOTIFICATION_RETRY_SECONDS = 60
-
-# Business entities use explicit methods; the generic interface only serves caches.
 RUNTIME_STATE_KEYS = {"exchange_rates"}
+_SUBSCRIPTION_KEYS = {
+    "id",
+    "name",
+    "category",
+    "billing_cycle",
+    "payment_date",
+    "amount",
+    "currency",
+    "notify_enabled",
+}
+_SETTINGS_KEYS = {"timezone", "remind_before_days", "notify_url", "reminder_time"}
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    settings: AppConfig
+    subscriptions: list[SubscriptionConfig]
+    groups_payload: dict
+    rates: dict | None
+    renewals: dict[str, bool]
+
+
+def _copy_rates(data: dict) -> dict:
+    rates = data.get("rates")
+    return {**data, "rates": dict(rates)} if isinstance(rates, dict) else dict(data)
+
+
+def _copy_groups_payload(payload: dict) -> dict:
+    return {
+        "categories": [
+            {
+                "name": group["name"],
+                "subscriptions": [dict(item) for item in group["subscriptions"]],
+            }
+            for group in payload["categories"]
+        ],
+        "revision": payload["revision"],
+    }
+
+
+def _close_connections(connections: set[sqlite3.Connection], lock: threading.Lock) -> None:
+    with lock:
+        items = list(connections)
+        connections.clear()
+    for connection in items:
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
 
 
 class Database:
@@ -46,6 +94,15 @@ class Database:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.path = self.data_dir / "barque.sqlite3"
+        self._local = threading.local()
+        self._connections_lock = threading.Lock()
+        self._connections: set[sqlite3.Connection] = set()
+        self._finalize = weakref.finalize(
+            self, _close_connections, self._connections, self._connections_lock
+        )
+        self._cache_lock = threading.RLock()
+        self._version = 1
+        self._snapshot: _Snapshot | None = None
         with self.connect() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript("""
@@ -66,15 +123,44 @@ class Database:
             """)
         self._initialize()
 
+    @property
+    def data_version(self) -> int:
+        with self._cache_lock:
+            return self._version
+
+    def _invalidate(self) -> None:
+        with self._cache_lock:
+            self._snapshot = None
+            self._version += 1
+
+    def _open_connection(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        connection.row_factory = sqlite3.Row
+        connection.executescript(
+            "PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA busy_timeout=30000;"
+        )
+        return connection
+
     @contextmanager
     def connect(self):
-        connection = sqlite3.connect(self.path, timeout=30)
-        connection.row_factory = sqlite3.Row
+        connection = getattr(self._local, "conn", None)
+        if connection is None:
+            connection = self._open_connection()
+            self._local.conn = connection
+            with self._connections_lock:
+                self._connections.add(connection)
         try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+            yield connection
+            if connection.in_transaction:
+                connection.commit()
+        except BaseException:
+            if connection.in_transaction:
+                connection.rollback()
+            raise
+
+    def close(self) -> None:
+        _close_connections(self._connections, self._connections_lock)
+        self._local.conn = None
 
     def _initialize(self):
         with self.connect() as connection:
@@ -87,48 +173,85 @@ class Database:
                 connection.execute("PRAGMA user_version=1")
             else:
                 settings = json.loads(row[0])
-                if "check_interval_seconds" in settings:
-                    del settings["check_interval_seconds"]
+                cleaned = {key: value for key, value in settings.items() if key in _SETTINGS_KEYS}
+                if cleaned != settings:
                     connection.execute(
-                        "UPDATE settings SET value = ? WHERE id = 1", (json.dumps(settings),)
+                        "UPDATE settings SET value = ? WHERE id = 1", (json.dumps(cleaned),)
                     )
-
-    @staticmethod
-    def _read_subscriptions(connection) -> list[SubscriptionConfig]:
-        return [
-            SubscriptionConfig(**{**dict(row), "notify_enabled": bool(row["notify_enabled"])})
-            for row in connection.execute("SELECT * FROM subscriptions ORDER BY rowid")
-        ]
-
-    @staticmethod
-    def _read_order(connection) -> dict:
-        row = connection.execute("SELECT value FROM state WHERE key='display_order'").fetchone()
-        return json.loads(row[0]) if row else {}
-
-    def get_config(self) -> Config:
-        with self.connect() as connection:
-            connection.execute("BEGIN")
-            settings = json.loads(
-                connection.execute("SELECT value FROM settings WHERE id = 1").fetchone()[0]
-            )
-            return Config(
-                AppConfig(**settings),
-                self._ordered(self._read_subscriptions(connection), self._read_order(connection)),
-            )
 
     @staticmethod
     def _ordered(subscriptions, order):
         categories = list(dict.fromkeys(item.category for item in subscriptions))
-        saved_categories = [name for name in order.get("categories", []) if name in categories]
-        categories = saved_categories + [
-            name for name in categories if name not in saved_categories
-        ]
-        category_ranks = {name: index for index, name in enumerate(categories)}
-        ranks = {value: index for index, value in enumerate(order.get("subscriptions", []))}
+        saved = [name for name in order.get("categories", []) if name in categories]
+        categories = saved + [name for name in categories if name not in saved]
+        category_ranks = {name: i for i, name in enumerate(categories)}
+        ranks = {value: i for i, value in enumerate(order.get("subscriptions", []))}
         return sorted(
             subscriptions,
             key=lambda item: (category_ranks[item.category], ranks.get(item.id, len(ranks))),
         )
+
+    @staticmethod
+    def _groups_payload(subscriptions: list[SubscriptionConfig], order: dict) -> dict:
+        groups = {name: [] for name in order.get("categories", [])}
+        for item in subscriptions:
+            groups.setdefault(item.category, []).append(asdict(item))
+        categories = [{"name": name, "subscriptions": items} for name, items in groups.items()]
+        revision = hashlib.sha256(json.dumps(categories, sort_keys=True).encode()).hexdigest()
+        return {"categories": categories, "revision": revision}
+
+    @staticmethod
+    def _read_ordered_and_payload(connection) -> tuple[list[SubscriptionConfig], dict]:
+        raw_subs = [
+            SubscriptionConfig(**{**dict(row), "notify_enabled": bool(row["notify_enabled"])})
+            for row in connection.execute("SELECT * FROM subscriptions ORDER BY rowid")
+        ]
+        order_row = connection.execute(
+            "SELECT value FROM state WHERE key='display_order'"
+        ).fetchone()
+        order = json.loads(order_row[0]) if order_row else {}
+        ordered = Database._ordered(raw_subs, order)
+        return ordered, Database._groups_payload(ordered, order)
+
+    def _load_snapshot(self) -> _Snapshot:
+        with self._cache_lock:
+            if self._snapshot is not None:
+                return self._snapshot
+            with self.connect() as connection:
+                connection.execute("BEGIN")
+                settings = AppConfig(
+                    **json.loads(
+                        connection.execute("SELECT value FROM settings WHERE id = 1").fetchone()[0]
+                    )
+                )
+                ordered, groups_payload = self._read_ordered_and_payload(connection)
+                rate_row = connection.execute(
+                    "SELECT value FROM state WHERE key = 'exchange_rates'"
+                ).fetchone()
+                rates = json.loads(rate_row[0]) if rate_row else None
+                renewals = {
+                    row[0]: True for row in connection.execute("SELECT cycle_key FROM renewals")
+                }
+            self._snapshot = _Snapshot(settings, ordered, groups_payload, rates, renewals)
+            return self._snapshot
+
+    def get_dashboard_snapshot(self) -> tuple[Config, dict, dict[str, bool], int]:
+        with self._cache_lock:
+            snap = self._load_snapshot()
+            rates = _copy_rates(snap.rates) if snap.rates is not None else {}
+            return (
+                Config(snap.settings, list(snap.subscriptions)),
+                rates,
+                dict(snap.renewals),
+                self._version,
+            )
+
+    def get_config(self) -> Config:
+        snap = self._load_snapshot()
+        return Config(snap.settings, list(snap.subscriptions))
+
+    def get_subscription_groups(self) -> dict:
+        return _copy_groups_payload(self._load_snapshot().groups_payload)
 
     def update_settings(self, data: dict) -> AppConfig:
         settings = validate_settings(data)
@@ -136,31 +259,30 @@ class Database:
             connection.execute(
                 "UPDATE settings SET value = ? WHERE id = 1", (json.dumps(asdict(settings)),)
             )
+        self._invalidate()
         return settings
 
-    def _subscription_groups(self, connection) -> dict:
-        items = self._read_subscriptions(connection)
-        order = self._read_order(connection)
-        groups = {name: [] for name in order.get("categories", [])}
-        for item in self._ordered(items, order):
-            groups.setdefault(item.category, []).append(asdict(item))
-        categories = [
-            {"name": name, "subscriptions": subscriptions} for name, subscriptions in groups.items()
-        ]
-        revision = hashlib.sha256(json.dumps(categories, sort_keys=True).encode()).hexdigest()
-        return {"categories": categories, "revision": revision}
-
-    def get_subscription_groups(self) -> dict:
-        with self.connect() as connection:
-            connection.execute("BEGIN")
-            return self._subscription_groups(connection)
+    @staticmethod
+    def _parse_subscription(
+        item: dict, seen: set[str], category: str | None = None, require_keys: bool = False
+    ) -> SubscriptionConfig:
+        if not isinstance(item, dict):
+            raise ValueError("订阅数据格式无效")
+        if require_keys and not (_SUBSCRIPTION_KEYS <= item.keys()):
+            raise ValueError("订阅数据缺少必填字段")
+        subscription_id = validate_subscription_id(item.get("id"))
+        if subscription_id in seen:
+            raise ValueError("订阅 ID 无效或重复")
+        seen.add(subscription_id)
+        payload = item if category is None else {**item, "category": category}
+        return validate_subscription(payload, subscription_id)
 
     def save_subscription_groups(self, data: dict) -> dict:
         if not isinstance(data.get("categories"), list) or not isinstance(
             data.get("revision"), str
         ):
             raise ValueError("缺少有效的订阅分类或版本")
-        categories, subscriptions, ids = [], [], set()
+        categories, subscriptions, seen = [], [], set()
         for group in data["categories"]:
             if not isinstance(group, dict) or not isinstance(group.get("subscriptions"), list):
                 raise ValueError("订阅分类格式无效")
@@ -172,29 +294,19 @@ class Database:
                 or name.strip() in categories
             ):
                 raise ValueError("分类名称不能为空、重复或超过 100 个字符")
-            categories.append(name.strip())
+            clean_name = name.strip()
+            categories.append(clean_name)
             for item in group["subscriptions"]:
-                if not isinstance(item, dict):
-                    raise ValueError("订阅数据格式无效")
-                subscription_id = validate_subscription_id(item.get("id"))
-                if subscription_id in ids:
-                    raise ValueError("订阅 ID 无效或重复")
-                subscription = validate_subscription(
-                    {**item, "category": name.strip()}, subscription_id
-                )
-                ids.add(subscription_id)
-                subscriptions.append(subscription)
+                subscriptions.append(self._parse_subscription(item, seen, category=clean_name))
+        order = {"categories": categories, "subscriptions": [item.id for item in subscriptions]}
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if self._subscription_groups(connection)["revision"] != data["revision"]:
+            if self._read_ordered_and_payload(connection)[1]["revision"] != data["revision"]:
                 raise SubscriptionConflictError("订阅已在其他页面更新，请重新加载后再编辑")
             self._replace_subscriptions(connection, subscriptions)
-            self._write_state(
-                connection,
-                "display_order",
-                {"categories": categories, "subscriptions": [item.id for item in subscriptions]},
-            )
-            return self._subscription_groups(connection)
+            self._write_state(connection, "display_order", order)
+        self._invalidate()
+        return self._groups_payload(subscriptions, order)
 
     def _replace_subscriptions(self, connection, subscriptions: list[SubscriptionConfig]):
         old = {
@@ -203,30 +315,32 @@ class Database:
                 "SELECT id, payment_date, billing_cycle FROM subscriptions"
             )
         }
-        for subscription in subscriptions:
-            if old.get(subscription.id) == (subscription.payment_date, subscription.billing_cycle):
-                old.pop(subscription.id)
-        for subscription_id in old:
-            connection.execute(
-                "DELETE FROM renewals WHERE cycle_key LIKE ?", (subscription_id + ":%",)
+        for sub in subscriptions:
+            if old.get(sub.id) == (sub.payment_date, sub.billing_cycle):
+                old.pop(sub.id)
+        if old:
+            patterns = [(sub_id + ":%",) for sub_id in old]
+            connection.executemany("DELETE FROM renewals WHERE cycle_key LIKE ?", patterns)
+            connection.executemany(
+                "DELETE FROM notification_attempts WHERE cycle_key LIKE ?", patterns
             )
         connection.execute("DELETE FROM subscriptions")
-        for subscription in subscriptions:
-            self._write_subscription(connection, subscription)
+        if subscriptions:
+            connection.executemany(
+                """INSERT INTO subscriptions (id, name, category, billing_cycle, payment_date, amount, currency, notify_enabled)
+                VALUES (:id, :name, :category, :billing_cycle, :payment_date, :amount, :currency, :notify_enabled)""",
+                [asdict(sub) for sub in subscriptions],
+            )
 
     def export_config(self) -> dict:
-        with self.connect() as connection:
-            connection.execute("BEGIN")
-            settings = json.loads(
-                connection.execute("SELECT value FROM settings WHERE id = 1").fetchone()[0]
-            )
-            groups = self._subscription_groups(connection)["categories"]
-            return {
-                "version": 1,
-                "settings": settings,
-                "categories": [group["name"] for group in groups],
-                "subscriptions": [item for group in groups for item in group["subscriptions"]],
-            }
+        snap = self._load_snapshot()
+        groups = snap.groups_payload["categories"]
+        return {
+            "version": 1,
+            "settings": asdict(snap.settings),
+            "categories": [group["name"] for group in groups],
+            "subscriptions": [dict(item) for group in groups for item in group["subscriptions"]],
+        }
 
     def import_config(self, data: dict) -> Config:
         if (
@@ -236,42 +350,14 @@ class Database:
             or not isinstance(data.get("subscriptions"), list)
         ):
             raise ValueError("配置文件格式或版本无效")
-        if (
-            not {
-                "timezone",
-                "remind_before_days",
-                "notify_url",
-                "reminder_time",
-            }
-            <= data["settings"].keys()
-        ):
+        if not (_SETTINGS_KEYS <= data["settings"].keys()):
             raise ValueError("配置缺少必填设置")
         settings = validate_settings(data["settings"])
-        subscriptions = []
-        seen = set()
-        for item in data["subscriptions"]:
-            if not isinstance(item, dict):
-                raise ValueError("订阅数据格式无效")
-            if (
-                not {
-                    "id",
-                    "name",
-                    "category",
-                    "billing_cycle",
-                    "payment_date",
-                    "amount",
-                    "currency",
-                    "notify_enabled",
-                }
-                <= item.keys()
-            ):
-                raise ValueError("订阅数据缺少必填字段")
-            subscription_id = validate_subscription_id(item.get("id"))
-            if subscription_id in seen:
-                raise ValueError("订阅 ID 无效或重复")
-            subscription = validate_subscription(item, subscription_id)
-            seen.add(subscription_id)
-            subscriptions.append(subscription)
+        seen: set[str] = set()
+        subscriptions = [
+            self._parse_subscription(item, seen, require_keys=True)
+            for item in data["subscriptions"]
+        ]
         categories = data.get(
             "categories", list(dict.fromkeys(item.category for item in subscriptions))
         )
@@ -280,31 +366,20 @@ class Database:
             for name in categories
         ):
             raise ValueError("配置中的分类格式无效")
-        if len(set(categories)) != len(categories) or not {
-            item.category for item in subscriptions
-        } <= set(categories):
+        if len(set(categories)) != len(categories) or not (
+            {item.category for item in subscriptions} <= set(categories)
+        ):
             raise ValueError("配置中的分类重复或缺失")
+        order = {"categories": categories, "subscriptions": [item.id for item in subscriptions]}
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             self._replace_subscriptions(connection, subscriptions)
-            self._write_state(
-                connection,
-                "display_order",
-                {"categories": categories, "subscriptions": [item.id for item in subscriptions]},
-            )
+            self._write_state(connection, "display_order", order)
             connection.execute(
                 "UPDATE settings SET value = ? WHERE id = 1", (json.dumps(asdict(settings)),)
             )
-        return Config(settings, subscriptions)
-
-    @staticmethod
-    def _write_subscription(connection, subscription: SubscriptionConfig):
-        values = asdict(subscription)
-        connection.execute(
-            """INSERT INTO subscriptions (id, name, category, billing_cycle, payment_date, amount, currency, notify_enabled)
-            VALUES (:id, :name, :category, :billing_cycle, :payment_date, :amount, :currency, :notify_enabled)""",
-            values,
-        )
+        self._invalidate()
+        return self.get_config()
 
     @staticmethod
     def _write_state(connection, key: str, value):
@@ -316,26 +391,28 @@ class Database:
     def read_state(self, key: str, default: dict) -> dict:
         if key not in RUNTIME_STATE_KEYS:
             raise ValueError("运行状态键无效")
-        with self.connect() as connection:
-            row = connection.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
-            return json.loads(row[0]) if row else deepcopy(default)
+        rates = self._load_snapshot().rates
+        return _copy_rates(rates) if rates is not None else _copy_rates(default)
 
     def write_state(self, key: str, value: dict):
         if key not in RUNTIME_STATE_KEYS:
             raise ValueError("运行状态键无效")
         with self.connect() as connection:
             self._write_state(connection, key, value)
+        self._invalidate()
 
     def load_renewals(self) -> dict:
-        with self.connect() as connection:
-            return {row[0]: True for row in connection.execute("SELECT cycle_key FROM renewals")}
+        return dict(self._load_snapshot().renewals)
 
     def set_renewed(self, cycle_key: str, renewed: bool):
+        if bool(self._load_snapshot().renewals.get(cycle_key)) == renewed:
+            return
         with self.connect() as connection:
             if renewed:
                 connection.execute("INSERT OR IGNORE INTO renewals VALUES (?)", (cycle_key,))
             else:
                 connection.execute("DELETE FROM renewals WHERE cycle_key = ?", (cycle_key,))
+        self._invalidate()
 
     def cleanup_renewals(self, active_keys: set[str], subscriptions: list[SubscriptionConfig]):
         anchors = {item.id: (item.payment_date, item.billing_cycle) for item in subscriptions}
@@ -348,13 +425,25 @@ class Database:
                 )
                 if anchors.get(row["id"]) == (row["payment_date"], row["billing_cycle"])
             }
+
             # Preserve marks created after a concurrent billing-anchor edit.
-            expired = [
-                (row[0],)
-                for row in connection.execute("SELECT cycle_key FROM renewals")
-                if row[0] not in active_keys and row[0].split(":", 1)[0] in unchanged
-            ]
-            connection.executemany("DELETE FROM renewals WHERE cycle_key = ?", expired)
+            def stale_keys(table: str) -> list[tuple[str]]:
+                return [
+                    (row[0],)
+                    for row in connection.execute(f"SELECT cycle_key FROM {table}")
+                    if row[0] not in active_keys and row[0].split(":", 1)[0] in unchanged
+                ]
+
+            expired_renewals = stale_keys("renewals")
+            expired_attempts = stale_keys("notification_attempts")
+            if expired_renewals:
+                connection.executemany("DELETE FROM renewals WHERE cycle_key = ?", expired_renewals)
+            if expired_attempts:
+                connection.executemany(
+                    "DELETE FROM notification_attempts WHERE cycle_key = ?", expired_attempts
+                )
+        if expired_renewals:
+            self._invalidate()
 
     def next_notification_retry_at(self, cycle_keys: set[str]) -> float | None:
         if not cycle_keys:
@@ -380,12 +469,7 @@ class Database:
                 """INSERT INTO notification_attempts VALUES (?, ?, 1, ?, ?, NULL)
                 ON CONFLICT(cycle_key) DO UPDATE SET status=excluded.status, attempts=attempts+1,
                 updated_at=excluded.updated_at, retry_at=excluded.retry_at, error=NULL""",
-                (
-                    cycle_key,
-                    NotificationStatus.PENDING,
-                    now,
-                    now + NOTIFICATION_LEASE_SECONDS,
-                ),
+                (cycle_key, NotificationStatus.PENDING, now, now + NOTIFICATION_LEASE_SECONDS),
             )
             return True
 

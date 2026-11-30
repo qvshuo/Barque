@@ -8,21 +8,20 @@ from unittest.mock import patch
 
 import httpx
 
+from app.auth import Authentication
 from app.config import AppConfig, SubscriptionConfig, validate_subscription_id
 from app.database import Database, NotificationStatus, SubscriptionConflictError
 from app.exchange import ExchangeService, RateStatus, resolve_rate_status
-from app.renewals import (
-    CycleState,
-    cycle_counts_in_monthly_due,
-    cycle_needs_reminder,
-    resolve_cycle_state,
-)
 from app.scheduler import Scheduler
 from app.subscriptions import (
+    CycleState,
     add_cycles,
     build_subscription_item,
     current_period_start,
+    cycle_counts_in_monthly_due,
+    cycle_needs_reminder,
     next_renewal_date,
+    resolve_cycle_state,
 )
 from app.web import create_app
 
@@ -69,19 +68,19 @@ class BillingTests(unittest.TestCase):
         def convert(amount, currency, cache):
             return amount
 
-        for today, days, status, progress in [
-            ("2024-02-21", 8, "active", 72.41),
-            ("2024-02-22", 7, "expiring", 75.86),
-            ("2024-02-29", 0, "expiring", 100),
-            ("2024-03-01", 30, "active", 3.23),
+        for today, days, state, progress in [
+            ("2024-02-21", 8, "normal", 72.41),
+            ("2024-02-22", 7, "soon", 75.86),
+            ("2024-02-29", 0, "urgent", 100),
+            ("2024-03-01", 30, "normal", 3.23),
         ]:
             with self.subTest(today=today):
                 item = build_subscription_item(
                     subscription(), 7, {}, convert, date.fromisoformat(today)
                 )
                 self.assertEqual(
-                    (item["days_left"], item["status"], item["progress_percent"]),
-                    (days, status, progress),
+                    (item["days_left"], item["cycle_state"], item["progress_percent"]),
+                    (days, state, progress),
                 )
         item = build_subscription_item(
             subscription(payment_date="2025-01-31"), 7, {}, convert, date(2024, 12, 31)
@@ -100,8 +99,8 @@ class BillingTests(unittest.TestCase):
         next_item = build_subscription_item(
             subscription(), 7, {}, convert, date(2024, 3, 1), {key: True}
         )
-        self.assertEqual(paid["button_state"]["status_kind"], "renewed")
-        self.assertEqual(next_item["button_state"]["status_kind"], "normal")
+        self.assertEqual(paid["cycle_state"], "paid")
+        self.assertEqual(next_item["cycle_state"], "normal")
         self.assertIsNone(paid["amount_cny"])
         self.assertEqual(paid["renewal_date"], "2024-02-29")
 
@@ -121,8 +120,8 @@ class BillingTests(unittest.TestCase):
                     )
         before = build_subscription_item(subscription(), 0, {}, convert, date(2024, 2, 28))
         due = build_subscription_item(subscription(), 0, {}, convert, date(2024, 2, 29))
-        self.assertEqual(before["status"], "active")
-        self.assertEqual(due["status"], "expiring")
+        self.assertEqual(before["cycle_state"], "normal")
+        self.assertEqual(due["cycle_state"], "urgent")
 
     def test_cycle_state_machine_and_rate_status(self):
         self.assertEqual(resolve_cycle_state(10, False, 7), CycleState.NORMAL)
@@ -166,6 +165,7 @@ class DatabaseTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.db = Database(Path(self.temp.name))
+        self.addCleanup(self.db.close)
         self.scheduler = Scheduler(self.db)
         self.app = create_app(self.db, self.scheduler, initial_password="test-password")
         self.client = self.app.test_client()
@@ -269,18 +269,21 @@ class DatabaseTests(unittest.TestCase):
         self.save(asdict(subscription()))
         backup = self.db.export_config()
         backup["settings"]["check_interval_seconds"] = 3600
+        legacy_db_settings = {**backup["settings"], "site_title": "Custom"}
         with self.db.connect() as connection:
             connection.execute(
-                "UPDATE settings SET value=? WHERE id=1", (json.dumps(backup["settings"]),)
+                "UPDATE settings SET value=? WHERE id=1", (json.dumps(legacy_db_settings),)
             )
         reopened = Database(Path(self.temp.name))
         self.assertEqual(len(reopened.get_config().subscriptions), 1)
         self.assertNotIn("check_interval_seconds", reopened.export_config()["settings"])
+        self.assertNotIn("site_title", reopened.export_config()["settings"])
         with reopened.connect() as connection:
-            self.assertNotIn(
-                "check_interval_seconds",
-                json.loads(connection.execute("SELECT value FROM settings").fetchone()[0]),
+            saved_settings = json.loads(
+                connection.execute("SELECT value FROM settings").fetchone()[0]
             )
+            self.assertNotIn("check_interval_seconds", saved_settings)
+            self.assertNotIn("site_title", saved_settings)
         reopened.import_config(backup)
         self.assertNotIn("check_interval_seconds", reopened.export_config()["settings"])
         self.assertEqual(len(reopened.get_config().subscriptions), 1)
@@ -391,6 +394,101 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(get.call_args.kwargs["params"]["to"], "USD")
         self.assertIsNone(service.amount_to_cny(10, "ZZZ", cache))
         self.assertAlmostEqual(service.amount_to_cny(10, "USD", cache), 71.43)
+
+    def test_write_through_cache_isolation_and_versioning(self):
+        v0 = self.db.data_version
+        self.save(asdict(subscription()))
+        v1 = self.db.data_version
+        self.assertGreater(v1, v0)
+
+        # Returned copies must never mutate internal cache state.
+        cfg = self.db.get_config()
+        cfg.subscriptions.clear()
+        self.assertEqual(len(self.db.get_config().subscriptions), 1)
+
+        groups = self.db.get_subscription_groups()
+        groups["categories"][0]["subscriptions"][0]["name"] = "mutated"
+        self.assertEqual(
+            self.db.get_subscription_groups()["categories"][0]["subscriptions"][0]["name"],
+            "测试",
+        )
+
+        # No-op set_renewed must not bump data_version; actual changes must bump it.
+        key = f"{'a' * 32}:2024-01-31:2024-02-29"
+        self.db.set_renewed(key, False)
+        self.assertEqual(self.db.data_version, v1)
+        self.db.set_renewed(key, True)
+        v2 = self.db.data_version
+        self.assertGreater(v2, v1)
+        self.db.set_renewed(key, True)
+        self.assertEqual(self.db.data_version, v2)
+
+        renewals = self.db.load_renewals()
+        renewals["fake"] = True
+        self.assertNotIn("fake", self.db.load_renewals())
+
+        self.db.close()
+        self.assertEqual(len(self.db.get_config().subscriptions), 1)
+        self.db.close()
+
+    def test_cleanup_renewals_prunes_obsolete_notification_attempts(self):
+        sub = subscription()
+        self.save(asdict(sub))
+        cfg = self.db.get_config()
+        active_key = f"{sub.id}:2024-01-31:2024-02-29"
+        stale_key = f"{sub.id}:2023-12-31:2024-01-31"
+        self.db.claim_notification(active_key)
+        self.db.claim_notification(stale_key)
+        v_before = self.db.data_version
+
+        self.db.cleanup_renewals({active_key}, cfg.subscriptions)
+        with self.db.connect() as conn:
+            remaining = {
+                row[0] for row in conn.execute("SELECT cycle_key FROM notification_attempts")
+            }
+        self.assertEqual(remaining, {active_key})
+        self.assertEqual(self.db.data_version, v_before)
+
+    @patch("app.scheduler.today_in_timezone", return_value=date(2024, 2, 22))
+    @patch("app.scheduler.send_bark_notification", return_value=True)
+    def test_send_due_notifications_aborts_immediately_on_app_change(self, send, _today):
+        sub1 = asdict(subscription(id="a" * 32, name="第一个"))
+        sub2 = asdict(subscription(id="b" * 32, name="第二个"))
+        groups = self.db.get_subscription_groups()
+        groups["categories"] = [{"name": "分类", "subscriptions": [sub1, sub2]}]
+        self.db.save_subscription_groups(groups)
+        self.db.update_settings(asdict(replace(AppConfig(), notify_url="https://example.com/key")))
+        config = self.db.get_config()
+        dashboard = self.scheduler.get_dashboard(config)
+        changed = replace(config, app=replace(config.app, remind_before_days=3))
+
+        with patch.object(self.db, "get_config", return_value=changed) as get_cfg:
+            self.scheduler.send_due_notifications(config, dashboard)
+
+        get_cfg.assert_called_once_with()
+        send.assert_not_called()
+
+    def test_deleting_subscription_prunes_notification_attempts(self):
+        sub = subscription()
+        self.save(asdict(sub))
+        key = f"{sub.id}:2024-01-31:2024-02-29"
+        self.db.claim_notification(key)
+        groups = self.db.get_subscription_groups()
+        groups["categories"] = []
+        self.db.save_subscription_groups(groups)
+        with self.db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM notification_attempts").fetchone()[0], 0
+            )
+
+    def test_invalid_login_does_not_touch_database(self):
+        auth = Authentication(self.db, "secret-pass")
+        with patch.object(self.db, "connect", side_effect=AssertionError("should not connect")):
+            self.assertIsNone(auth.login("wrong-pass"))
+            self.assertIsNone(auth.login(12345))
+        token = auth.login("secret-pass")
+        self.assertIsNotNone(token)
+        self.assertTrue(auth.authenticated(token))
 
 
 if __name__ == "__main__":
