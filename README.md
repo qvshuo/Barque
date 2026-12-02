@@ -6,10 +6,6 @@
 
 订阅提醒工具，在到期前通过 Bark 自动向 iPhone 推送通知。
 
-## 截图
-
-![Screenshot](./docs/assets/screenshot.webp)
-
 ## 快速开始
 
 ```shell
