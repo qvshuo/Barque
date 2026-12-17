@@ -831,6 +831,31 @@ class BrowserTests(unittest.TestCase):
         )
         self.assertNotEqual(page.locator("#dashboard").get_attribute("data-etag"), initial_etag)
 
+    def test_multi_interval_subscription_edit_and_dashboard_layout(self):
+        self.navigate("订阅")
+        row = self.page.get_by_role("group", name="订阅1", exact=True)
+        row.get_by_label("周期数", exact=True).fill("3")
+        row.get_by_label("计费周期", exact=True).select_option("year")
+        row.get_by_label("金额", exact=True).fill("300")
+        self.save()
+        self.page.reload()
+        reloaded = self.page.get_by_role("group", name="订阅1", exact=True)
+        expect(reloaded.get_by_label("周期数", exact=True)).to_have_value("3")
+        expect(reloaded.get_by_label("计费周期", exact=True)).to_have_value("year")
+
+        self.navigate("概览")
+        first_card = self.page.locator("article.subscription").first
+        expect(first_card).to_contain_text("/ 3 年")
+        expect(first_card).to_contain_text("年均")
+        for width in (320, 375, 1440):
+            for theme in ("light", "dark"):
+                with self.subTest(width=width, theme=theme):
+                    self.page.set_viewport_size({"width": width, "height": 900})
+                    self.page.emulate_media(color_scheme=theme)
+                    self.assertTrue(
+                        self.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    )
+
 
 if __name__ == "__main__":
     import logging

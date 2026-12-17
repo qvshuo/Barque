@@ -107,6 +107,7 @@ function groups() {
           ...values,
           id: row.dataset.id,
           category: name,
+          billing_interval: Number(values.billing_interval),
           amount: Number(values.amount),
           notify_enabled: $("[name=notify_enabled]", row).checked,
         };

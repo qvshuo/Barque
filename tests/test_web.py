@@ -528,6 +528,80 @@ class WebTests(unittest.TestCase):
             self.assertIn("新订阅", updated.get_data(as_text=True))
             self.assertEqual(build.call_count, 3)
 
+    def test_multi_interval_card_rendering_and_validation(self):
+        self.db.write_state(
+            "exchange_rates",
+            {
+                "date": "2026-01-01",
+                "updated_at": "2026-01-01T09:00:00",
+                "rates": {"CNY": 1.0, "USD": 0.2},
+            },
+        )
+        groups = self.db.get_subscription_groups()
+        groups["categories"] = [
+            {
+                "name": "多年与自定义",
+                "subscriptions": [
+                    {
+                        "id": "a" * 32,
+                        "name": "三年会员",
+                        "category": "多年与自定义",
+                        "billing_cycle": "year",
+                        "billing_interval": 3,
+                        "payment_date": "2024-01-01",
+                        "amount": 300,
+                        "currency": "CNY",
+                        "notify_enabled": True,
+                    },
+                    {
+                        "id": "b" * 32,
+                        "name": "半年外币",
+                        "category": "多年与自定义",
+                        "billing_cycle": "month",
+                        "billing_interval": 6,
+                        "payment_date": "2024-01-01",
+                        "amount": 60,
+                        "currency": "USD",
+                        "notify_enabled": True,
+                    },
+                    {
+                        "id": "c" * 32,
+                        "name": "单年订阅",
+                        "category": "多年与自定义",
+                        "billing_cycle": "year",
+                        "billing_interval": 1,
+                        "payment_date": "2024-01-01",
+                        "amount": 120,
+                        "currency": "CNY",
+                        "notify_enabled": True,
+                    },
+                ],
+            }
+        ]
+        saved = self.client.put("/api/subscription-groups", json=groups, headers=self.headers)
+        self.assertEqual(saved.status_code, 200)
+
+        html = self.get("/").text
+        self.assertIn("/ 3 年", html)
+        self.assertIn("年均 ¥100.00", html)
+        self.assertIn("/ 6 个月", html)
+        self.assertIn("约 ¥300.00 · 年均 ¥600.00", html)
+        self.assertIn("/ 年", html)
+        self.assertNotIn("年均 ¥120.00", html)
+
+        subs_html = self.get("/?page=subscriptions").text
+        self.assertIn('name="billing_interval"', subs_html)
+        self.assertIn('aria-label="周期数"', subs_html)
+
+        for bad in (0, 101, "2"):
+            bad_groups = self.db.get_subscription_groups()
+            bad_groups["categories"][0]["subscriptions"][0]["billing_interval"] = bad
+            resp = self.client.put(
+                "/api/subscription-groups", json=bad_groups, headers=self.headers
+            )
+            self.assertEqual(resp.status_code, 400)
+            self.assertEqual(resp.json["code"], "validation_error")
+
 
 if __name__ == "__main__":
     unittest.main()

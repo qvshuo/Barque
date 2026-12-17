@@ -21,14 +21,24 @@ from werkzeug.exceptions import HTTPException
 
 from app.auth import COOKIE_NAME, SESSION_SECONDS, Authentication, RateLimitError
 from app.bark import send_bark_notification
-from app.config import Config, validate_settings
+from app.config import MAX_BILLING_INTERVAL, Config, validate_settings
 from app.database import Database, SubscriptionConflictError
 from app.exchange import DEFAULT_CURRENCIES
 from app.scheduler import Scheduler, today_in_timezone
 from app.subscriptions import toggle_subscription_renewal
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CYCLES = {"week": "每周", "month": "每月", "quarter": "每季度", "year": "每年"}
+CYCLE_UNITS = {"week": "周", "month": "个月", "quarter": "季度", "year": "年"}
+_SINGLE_UNITS = {"week": "周", "month": "月", "quarter": "季度", "year": "年"}
+
+
+def cycle_label(billing_cycle: str, billing_interval: int = 1) -> str:
+    """Format a billing cycle unit for display on dashboard cards."""
+    if billing_interval == 1:
+        return _SINGLE_UNITS[billing_cycle]
+    return f"{billing_interval} {CYCLE_UNITS[billing_cycle]}"
+
+
 _SYMBOLS = {"CNY": "¥", "USD": "US$", "EUR": "€", "GBP": "£", "JPY": "JP¥", "HKD": "HK$"}
 _ZERO_DEC = {
     "JPY",
@@ -97,7 +107,12 @@ def create_app(
         return f"{symbol}{value:,.{digits}f}"
 
     app.jinja_env.filters["money"] = money
-    app.jinja_env.globals.update(asset=asset, cycles=CYCLES)
+    app.jinja_env.globals.update(
+        asset=asset,
+        cycle_units=CYCLE_UNITS,
+        cycle_label=cycle_label,
+        max_billing_interval=MAX_BILLING_INTERVAL,
+    )
     auth = Authentication(database, initial_password)
     render_lock = threading.Lock()
     render_cache: dict[tuple[str, bool], tuple[bytes, bytes]] = {}
@@ -281,6 +296,7 @@ def create_app(
                 "id": "",
                 "name": "",
                 "billing_cycle": "month",
+                "billing_interval": 1,
                 "payment_date": "",
                 "amount": 0,
                 "currency": "",

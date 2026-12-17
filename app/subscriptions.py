@@ -75,44 +75,56 @@ def _button_state_for(state: CycleState) -> dict[str, Any]:
     }
 
 
-def cycle_index(payment_date: date, billing_cycle: str, target: date) -> int:
+def cycle_index(
+    payment_date: date, billing_cycle: str, target: date, billing_interval: int = 1
+) -> int:
     if target <= payment_date:
         return 0
     if billing_cycle == "week":
-        return (target - payment_date).days // 7
+        return (target - payment_date).days // (7 * billing_interval)
     months = (target.year - payment_date.year) * 12 + target.month - payment_date.month
-    return months // CYCLE_MONTHS[billing_cycle]
+    return months // (CYCLE_MONTHS[billing_cycle] * billing_interval)
 
 
-def add_cycles(payment_date: date, billing_cycle: str, cycle_count: int) -> date:
+def add_cycles(
+    payment_date: date, billing_cycle: str, cycle_count: int, billing_interval: int = 1
+) -> date:
     if billing_cycle == "week":
-        return payment_date + timedelta(days=cycle_count * 7)
+        return payment_date + timedelta(days=cycle_count * 7 * billing_interval)
     total_months = (
         payment_date.year * 12
         + (payment_date.month - 1)
-        + cycle_count * CYCLE_MONTHS[billing_cycle]
+        + cycle_count * CYCLE_MONTHS[billing_cycle] * billing_interval
     )
     year, month_zero = divmod(total_months, 12)
     month = month_zero + 1
     return date(year, month, min(payment_date.day, calendar.monthrange(year, month)[1]))
 
 
-def next_renewal_date(payment_date: date, billing_cycle: str, today: date) -> date:
-    count = cycle_index(payment_date, billing_cycle, today)
-    renewal = add_cycles(payment_date, billing_cycle, count)
-    return add_cycles(payment_date, billing_cycle, count + 1) if renewal < today else renewal
+def next_renewal_date(
+    payment_date: date, billing_cycle: str, today: date, billing_interval: int = 1
+) -> date:
+    count = cycle_index(payment_date, billing_cycle, today, billing_interval)
+    renewal = add_cycles(payment_date, billing_cycle, count, billing_interval)
+    return (
+        add_cycles(payment_date, billing_cycle, count + 1, billing_interval)
+        if renewal < today
+        else renewal
+    )
 
 
-def current_period_start(payment_date: date, billing_cycle: str, renewal_date: date) -> date:
-    count = cycle_index(payment_date, billing_cycle, renewal_date)
-    return add_cycles(payment_date, billing_cycle, max(0, count - 1))
+def current_period_start(
+    payment_date: date, billing_cycle: str, renewal_date: date, billing_interval: int = 1
+) -> date:
+    count = cycle_index(payment_date, billing_cycle, renewal_date, billing_interval)
+    return add_cycles(payment_date, billing_cycle, max(0, count - 1), billing_interval)
 
 
 def _period_metrics(
-    payment_date: date, billing_cycle: str, today: date
+    payment_date: date, billing_cycle: str, today: date, billing_interval: int = 1
 ) -> tuple[date, date, int, float, float]:
-    renewal_date = next_renewal_date(payment_date, billing_cycle, today)
-    period_start = current_period_start(payment_date, billing_cycle, renewal_date)
+    renewal_date = next_renewal_date(payment_date, billing_cycle, today, billing_interval)
+    period_start = current_period_start(payment_date, billing_cycle, renewal_date, billing_interval)
     total_days = max((renewal_date - period_start).days, 1)
     progress_percent = round(max(0, min((today - period_start).days / total_days * 100, 100)), 2)
     days_left = (renewal_date - today).days
@@ -125,8 +137,14 @@ def _period_metrics(
     )
 
 
-def _yearly_cny(amount_cny: float | None, billing_cycle: str) -> float | None:
-    return None if amount_cny is None else round(amount_cny * YEARLY_MULTIPLIERS[billing_cycle], 2)
+def _yearly_cny(
+    amount_cny: float | None, billing_cycle: str, billing_interval: int = 1
+) -> float | None:
+    return (
+        None
+        if amount_cny is None
+        else round(amount_cny * YEARLY_MULTIPLIERS[billing_cycle] / billing_interval, 2)
+    )
 
 
 def build_subscription_item(
@@ -139,7 +157,7 @@ def build_subscription_item(
 ) -> dict:
     payment_date = date.fromisoformat(subscription.payment_date)
     renewal_date, period_start, days_left, progress_percent, visual_progress = _period_metrics(
-        payment_date, subscription.billing_cycle, today
+        payment_date, subscription.billing_cycle, today, subscription.billing_interval
     )
     payment_iso, renewal_iso = payment_date.isoformat(), renewal_date.isoformat()
     cycle_renewed = is_cycle_renewed(
@@ -152,6 +170,7 @@ def build_subscription_item(
         "name": subscription.name,
         "category": subscription.category,
         "billing_cycle": subscription.billing_cycle,
+        "billing_interval": subscription.billing_interval,
         "payment_date": payment_iso,
         "period_start": period_start.isoformat(),
         "renewal_date": renewal_iso,
@@ -163,7 +182,9 @@ def build_subscription_item(
         "currency": subscription.currency,
         "amount_cny": amount_cny,
         "rate_status": resolve_rate_status(subscription.currency, rates_cache).value,
-        "yearly_estimated_cny": _yearly_cny(amount_cny, subscription.billing_cycle),
+        "yearly_estimated_cny": _yearly_cny(
+            amount_cny, subscription.billing_cycle, subscription.billing_interval
+        ),
         "notify_enabled": subscription.notify_enabled,
         "button_state": _button_state_for(cycle_state),
     }
@@ -243,7 +264,9 @@ def summarize_dashboard(
     yearly = 0.0
     for sub in config.subscriptions:
         payment_date = date.fromisoformat(sub.payment_date)
-        renewal_date = next_renewal_date(payment_date, sub.billing_cycle, today)
+        renewal_date = next_renewal_date(
+            payment_date, sub.billing_cycle, today, sub.billing_interval
+        )
         days_left = (renewal_date - today).days
         is_paid = is_cycle_renewed(
             renewed, sub.id, payment_date.isoformat(), renewal_date.isoformat()
@@ -256,7 +279,7 @@ def summarize_dashboard(
             continue
         if renewal_date.isoformat()[:7] == today_month and cycle_counts_in_monthly_due(state):
             monthly += amount_cny
-        yearly += _yearly_cny(amount_cny, sub.billing_cycle) or 0.0
+        yearly += _yearly_cny(amount_cny, sub.billing_cycle, sub.billing_interval) or 0.0
     return expiring, round(monthly, 2), round(yearly, 2)
 
 
@@ -283,7 +306,7 @@ def toggle_subscription_renewal(
         raise ValueError("该账期已失效，请刷新页面")
     anchor = date.fromisoformat(subscription.payment_date)
     expected_renewal, _, days_left, _, visual_progress = _period_metrics(
-        anchor, subscription.billing_cycle, today
+        anchor, subscription.billing_cycle, today, subscription.billing_interval
     )
     if anchor.isoformat() != payment_date or expected_renewal.isoformat() != renewal_date:
         raise ValueError("该账期已失效，请刷新页面")

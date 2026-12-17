@@ -149,7 +149,14 @@ class Scheduler:
         if (
             any(
                 getattr(current, key) != item[key]
-                for key in ("name", "category", "billing_cycle", "payment_date", "currency")
+                for key in (
+                    "name",
+                    "category",
+                    "billing_cycle",
+                    "billing_interval",
+                    "payment_date",
+                    "currency",
+                )
             )
             or round(current.amount, 2) != item["amount"]
         ):

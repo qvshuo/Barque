@@ -53,6 +53,7 @@ nav a[aria-current] { background: var(--secondary); color: var(--foreground); }
 .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .subscription { gap: 14px; padding: 20px; }
 .subscription > header, .subscription > footer { padding: 0; }
+.subscription > footer > span { min-width: 0; overflow-wrap: anywhere; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; }
 .amount { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; transition: opacity var(--transition); }
 .due-date, .due-text { font-variant-numeric: tabular-nums; }
@@ -72,6 +73,8 @@ nav a[aria-current] { background: var(--secondary); color: var(--foreground); }
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
   transition: background-color var(--transition), color var(--transition), opacity var(--transition);
 }
 .renew:hover:not(:disabled) { background: var(--secondary); color: var(--foreground); }
@@ -102,6 +105,12 @@ label.row { flex-direction: row; }
 .field-hint { line-height: 1.4; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .form-grid .select { width: 100%; }
+.cycle-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.cycle-field > .field-label { font-weight: 500; }
+.cycle-input { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cycle-input > span { flex-shrink: 0; }
+.cycle-input > .input { width: 72px; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.cycle-input > .select { flex: 1; min-width: 0; width: auto; }
 
 .editor {
   border: 1px solid var(--border);

@@ -9,19 +9,22 @@ from unittest.mock import patch
 import httpx
 
 from app.auth import Authentication
-from app.config import AppConfig, SubscriptionConfig, validate_subscription_id
+from app.config import AppConfig, Config, SubscriptionConfig, validate_subscription_id
 from app.database import Database, NotificationStatus, SubscriptionConflictError
 from app.exchange import ExchangeService, RateStatus, resolve_rate_status
 from app.scheduler import Scheduler
 from app.subscriptions import (
     CycleState,
     add_cycles,
+    build_dashboard,
     build_subscription_item,
     current_period_start,
     cycle_counts_in_monthly_due,
     cycle_needs_reminder,
     next_renewal_date,
     resolve_cycle_state,
+    summarize_dashboard,
+    toggle_subscription_renewal,
 )
 from app.web import create_app
 
@@ -158,6 +161,93 @@ class BillingTests(unittest.TestCase):
             resolve_rate_status("USD", {"rates": {"CNY": 1.0, "USD": 0.14}}),
             RateStatus.AVAILABLE,
         )
+
+    def test_multi_interval_calendar_boundaries_and_rollover(self):
+        cases = [
+            ("2024-01-01", "year", 3, "2025-01-01", "2027-01-01"),
+            ("2024-01-01", "year", 3, "2027-01-01", "2027-01-01"),
+            ("2024-01-01", "year", 3, "2027-01-02", "2030-01-01"),
+            ("2024-02-29", "year", 4, "2025-02-28", "2028-02-29"),
+            ("2024-01-31", "month", 6, "2024-03-01", "2024-07-31"),
+            ("2024-01-31", "month", 6, "2024-08-01", "2025-01-31"),
+            ("2024-01-31", "quarter", 2, "2024-05-01", "2024-07-31"),
+            ("2024-12-30", "week", 2, "2025-01-01", "2025-01-13"),
+        ]
+        for anchor, cycle, interval, today, expected in cases:
+            with self.subTest(anchor=anchor, cycle=cycle, interval=interval, today=today):
+                anchor_d = date.fromisoformat(anchor)
+                expected_d = date.fromisoformat(expected)
+                self.assertEqual(
+                    next_renewal_date(anchor_d, cycle, date.fromisoformat(today), interval),
+                    expected_d,
+                )
+                self.assertEqual(
+                    current_period_start(anchor_d, cycle, expected_d, interval),
+                    add_cycles(
+                        anchor_d,
+                        cycle,
+                        max(0, 1 if expected_d > add_cycles(anchor_d, cycle, 1, interval) else 0),
+                        interval,
+                    ),
+                )
+
+    def test_multi_year_annualized_cost_and_final_expiry_reminder(self):
+        sub = subscription(
+            billing_cycle="year",
+            billing_interval=3,
+            payment_date="2024-01-01",
+            amount=300,
+        )
+        cfg = Config(AppConfig(remind_before_days=7), [sub])
+
+        def convert(amount, currency, cache):
+            return float(amount)
+
+        for anniversary in (date(2025, 1, 1), date(2026, 1, 1)):
+            dash = build_dashboard(cfg, {}, convert, anniversary)
+            item = dash["category_groups"][0]["subscription_items"][0]
+            self.assertEqual(item["renewal_date"], "2027-01-01")
+            self.assertEqual(item["cycle_state"], "normal")
+            self.assertEqual(item["yearly_estimated_cny"], 100.0)
+            self.assertEqual(dash["summary"]["expiring_subscription_count"], 0)
+            self.assertEqual(dash["summary"]["monthly_due_cny"], 0.0)
+            self.assertEqual(dash["summary"]["yearly_estimated_cny"], 100.0)
+            self.assertEqual(
+                summarize_dashboard(cfg, {}, anniversary, amount_to_cny=convert),
+                (0, 0.0, 100.0),
+            )
+
+        soon_day = date(2026, 12, 26)
+        soon_dash = build_dashboard(cfg, {}, convert, soon_day)
+        self.assertEqual(
+            soon_dash["category_groups"][0]["subscription_items"][0]["cycle_state"], "soon"
+        )
+        self.assertEqual(soon_dash["summary"]["expiring_subscription_count"], 1)
+        self.assertEqual(soon_dash["summary"]["monthly_due_cny"], 0.0)
+        self.assertEqual(soon_dash["summary"]["yearly_estimated_cny"], 100.0)
+
+        toggled = toggle_subscription_renewal(
+            cfg,
+            {},
+            {},
+            soon_day,
+            sub.id,
+            "2024-01-01",
+            "2027-01-01",
+            True,
+            amount_to_cny=convert,
+        )
+        self.assertEqual(toggled["cycle_state"], "paid")
+        self.assertEqual(toggled["summary"]["expiring_subscription_count"], 0)
+        self.assertEqual(toggled["summary"]["yearly_estimated_cny"], 100.0)
+
+        due_day = date(2027, 1, 1)
+        due_dash = build_dashboard(cfg, {}, convert, due_day)
+        self.assertEqual(
+            due_dash["category_groups"][0]["subscription_items"][0]["cycle_state"], "urgent"
+        )
+        self.assertEqual(due_dash["summary"]["monthly_due_cny"], 300.0)
+        self.assertEqual(due_dash["summary"]["yearly_estimated_cny"], 100.0)
 
 
 class DatabaseTests(unittest.TestCase):
@@ -489,6 +579,114 @@ class DatabaseTests(unittest.TestCase):
         token = auth.login("secret-pass")
         self.assertIsNotNone(token)
         self.assertTrue(auth.authenticated(token))
+
+    def test_billing_interval_validation_and_roundtrip(self):
+        for valid in (1, 3, 100):
+            with self.subTest(valid=valid):
+                self.save(asdict(subscription(billing_interval=valid)))
+                self.assertEqual(self.db.get_config().subscriptions[0].billing_interval, valid)
+        self.save(asdict(subscription(billing_interval=3)))
+        exported = self.db.export_config()
+        self.assertEqual(exported["subscriptions"][0]["billing_interval"], 3)
+        self.db.import_config(exported)
+        self.assertEqual(self.db.get_config().subscriptions[0].billing_interval, 3)
+        for invalid in (0, -1, 101, 1.5, "3", True, False, None):
+            with self.subTest(invalid=invalid):
+                payload = asdict(subscription())
+                payload["billing_interval"] = invalid
+                with self.assertRaises(ValueError):
+                    self.save(payload)
+
+    def test_legacy_schema_migration_and_backup_import_default_interval(self):
+        import json
+        import sqlite3
+        from contextlib import closing
+
+        legacy_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(legacy_dir.cleanup)
+        db_path = Path(legacy_dir.name) / "barque.sqlite3"
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.executescript("""
+                    CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
+                    CREATE TABLE subscriptions (
+                        id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                        billing_cycle TEXT NOT NULL, payment_date TEXT NOT NULL,
+                        amount REAL NOT NULL CHECK(amount >= 0), currency TEXT NOT NULL,
+                        notify_enabled INTEGER NOT NULL CHECK(notify_enabled IN (0, 1))
+                    );
+                    CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE notification_attempts (
+                        cycle_key TEXT PRIMARY KEY, status TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, retry_at REAL NOT NULL,
+                        error TEXT
+                    );
+                    CREATE TABLE renewals (cycle_key TEXT PRIMARY KEY);
+                    INSERT INTO settings VALUES (1, '{"timezone":"Asia/Shanghai","remind_before_days":7,"notify_url":"","reminder_time":"09:00"}');
+                    INSERT INTO subscriptions VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '旧订阅', '软件', 'year', '2024-01-01', 100, 'CNY', 1);
+                """)
+                conn.execute("PRAGMA user_version=1")
+        migrated = Database(Path(legacy_dir.name))
+        self.addCleanup(migrated.close)
+        with migrated.connect() as conn:
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(subscriptions)")}
+            self.assertIn("billing_interval", cols)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(migrated.get_config().subscriptions[0].billing_interval, 1)
+
+        backup = migrated.export_config()
+        del backup["subscriptions"][0]["billing_interval"]
+        migrated.import_config(json.loads(json.dumps(backup)))
+        self.assertEqual(migrated.get_config().subscriptions[0].billing_interval, 1)
+
+    @patch("app.scheduler.send_bark_notification", return_value=True)
+    @patch("app.scheduler.ExchangeService.sync_once_per_day")
+    def test_multi_year_scheduler_skips_anniversaries_until_final_expiry(self, _rates, send):
+        self.db.update_settings(asdict(replace(AppConfig(), notify_url="https://example.com/key")))
+        self.save(
+            asdict(
+                subscription(
+                    billing_cycle="year",
+                    billing_interval=3,
+                    payment_date="2024-01-01",
+                    amount=300,
+                )
+            )
+        )
+        for day in (date(2025, 1, 1), date(2026, 1, 1)):
+            with (
+                patch("app.scheduler.today_in_timezone", return_value=day),
+                patch(
+                    "app.scheduler.local_now",
+                    return_value=datetime(day.year, day.month, day.day, 9, 0),
+                ),
+            ):
+                self.scheduler.run_once()
+        send.assert_not_called()
+
+        with (
+            patch("app.scheduler.today_in_timezone", return_value=date(2026, 12, 26)),
+            patch("app.scheduler.local_now", return_value=datetime(2026, 12, 26, 9, 0)),
+        ):
+            self.scheduler.run_once()
+        send.assert_called_once()
+
+    def test_changing_billing_interval_prunes_renewals_and_blocks_stale_delivery(self):
+        sub = subscription(billing_cycle="year", billing_interval=1, payment_date="2024-01-31")
+        self.save(asdict(sub))
+        key = f"{sub.id}:2024-01-31:2025-01-31"
+        self.db.set_renewed(key, True)
+        self.db.claim_notification(key)
+        with patch("app.scheduler.today_in_timezone", return_value=date(2025, 1, 28)):
+            old_item = self.scheduler.get_dashboard()["category_groups"][0]["subscription_items"][0]
+
+        self.save(asdict(replace(sub, billing_interval=3)))
+        self.assertEqual(self.db.load_renewals(), {})
+        with self.db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM notification_attempts").fetchone()[0], 0
+            )
+        self.assertFalse(self.scheduler._is_item_deliverable(self.db.get_config(), old_item))
 
 
 if __name__ == "__main__":

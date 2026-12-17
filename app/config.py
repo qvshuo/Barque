@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 BILLING_CYCLES = {"week", "month", "quarter", "year"}
+MAX_BILLING_INTERVAL = 100
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class SubscriptionConfig:
     currency: str
     notify_enabled: bool = True
     id: str = ""
+    billing_interval: int = 1
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,9 @@ def validate_subscription(data: dict, subscription_id: str = "") -> Subscription
     billing_cycle = data.get("billing_cycle")
     if not isinstance(billing_cycle, str) or billing_cycle not in BILLING_CYCLES:
         raise ValueError("请选择有效的计费周期")
+    billing_interval = data.get("billing_interval", 1)
+    if type(billing_interval) is not int or not 1 <= billing_interval <= MAX_BILLING_INTERVAL:
+        raise ValueError(f"周期数必须是 1 至 {MAX_BILLING_INTERVAL} 之间的整数")
     payment_date = required_str(data, "payment_date", 10)
     try:
         if date.fromisoformat(payment_date).isoformat() != payment_date:
@@ -123,4 +128,5 @@ def validate_subscription(data: dict, subscription_id: str = "") -> Subscription
         currency,
         notify_enabled,
         subscription_id,
+        billing_interval=billing_interval,
     )

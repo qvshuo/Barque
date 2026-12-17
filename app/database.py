@@ -109,7 +109,9 @@ class Database:
                 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS subscriptions (
                     id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
-                    billing_cycle TEXT NOT NULL, payment_date TEXT NOT NULL,
+                    billing_cycle TEXT NOT NULL,
+                    billing_interval INTEGER NOT NULL DEFAULT 1 CHECK(billing_interval >= 1),
+                    payment_date TEXT NOT NULL,
                     amount REAL NOT NULL CHECK(amount >= 0), currency TEXT NOT NULL,
                     notify_enabled INTEGER NOT NULL CHECK(notify_enabled IN (0, 1))
                 );
@@ -170,7 +172,7 @@ class Database:
                 connection.execute(
                     "INSERT INTO settings VALUES (1, ?)", (json.dumps(asdict(AppConfig())),)
                 )
-                connection.execute("PRAGMA user_version=1")
+                connection.execute("PRAGMA user_version=2")
             else:
                 settings = json.loads(row[0])
                 cleaned = {key: value for key, value in settings.items() if key in _SETTINGS_KEYS}
@@ -178,6 +180,14 @@ class Database:
                     connection.execute(
                         "UPDATE settings SET value = ? WHERE id = 1", (json.dumps(cleaned),)
                     )
+            columns = {
+                col["name"] for col in connection.execute("PRAGMA table_info(subscriptions)")
+            }
+            if "billing_interval" not in columns:
+                connection.execute(
+                    "ALTER TABLE subscriptions ADD COLUMN billing_interval INTEGER NOT NULL DEFAULT 1 CHECK(billing_interval >= 1)"
+                )
+                connection.execute("PRAGMA user_version=2")
 
     @staticmethod
     def _ordered(subscriptions, order):
@@ -310,13 +320,13 @@ class Database:
 
     def _replace_subscriptions(self, connection, subscriptions: list[SubscriptionConfig]):
         old = {
-            row["id"]: (row["payment_date"], row["billing_cycle"])
+            row["id"]: (row["payment_date"], row["billing_cycle"], row["billing_interval"])
             for row in connection.execute(
-                "SELECT id, payment_date, billing_cycle FROM subscriptions"
+                "SELECT id, payment_date, billing_cycle, billing_interval FROM subscriptions"
             )
         }
         for sub in subscriptions:
-            if old.get(sub.id) == (sub.payment_date, sub.billing_cycle):
+            if old.get(sub.id) == (sub.payment_date, sub.billing_cycle, sub.billing_interval):
                 old.pop(sub.id)
         if old:
             patterns = [(sub_id + ":%",) for sub_id in old]
@@ -327,8 +337,8 @@ class Database:
         connection.execute("DELETE FROM subscriptions")
         if subscriptions:
             connection.executemany(
-                """INSERT INTO subscriptions (id, name, category, billing_cycle, payment_date, amount, currency, notify_enabled)
-                VALUES (:id, :name, :category, :billing_cycle, :payment_date, :amount, :currency, :notify_enabled)""",
+                """INSERT INTO subscriptions (id, name, category, billing_cycle, billing_interval, payment_date, amount, currency, notify_enabled)
+                VALUES (:id, :name, :category, :billing_cycle, :billing_interval, :payment_date, :amount, :currency, :notify_enabled)""",
                 [asdict(sub) for sub in subscriptions],
             )
 
@@ -415,15 +425,19 @@ class Database:
         self._invalidate()
 
     def cleanup_renewals(self, active_keys: set[str], subscriptions: list[SubscriptionConfig]):
-        anchors = {item.id: (item.payment_date, item.billing_cycle) for item in subscriptions}
+        anchors = {
+            item.id: (item.payment_date, item.billing_cycle, item.billing_interval)
+            for item in subscriptions
+        }
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             unchanged = {
                 row["id"]
                 for row in connection.execute(
-                    "SELECT id, payment_date, billing_cycle FROM subscriptions"
+                    "SELECT id, payment_date, billing_cycle, billing_interval FROM subscriptions"
                 )
-                if anchors.get(row["id"]) == (row["payment_date"], row["billing_cycle"])
+                if anchors.get(row["id"])
+                == (row["payment_date"], row["billing_cycle"], row["billing_interval"])
             }
 
             # Preserve marks created after a concurrent billing-anchor edit.
