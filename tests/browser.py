@@ -856,6 +856,39 @@ class BrowserTests(unittest.TestCase):
                         self.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                     )
 
+    def test_tabs_share_logo_title_and_content_alignment(self):
+        for width, height in ((1440, 900), (375, 812)):
+            with self.subTest(width=width):
+                self.page.set_viewport_size({"width": width, "height": height})
+                metrics = {}
+                for tab, path in (
+                    ("home", "/"),
+                    ("subscriptions", "/?page=subscriptions"),
+                    ("settings", "/?page=settings"),
+                ):
+                    self.page.goto(path)
+                    self.assertTrue(
+                        self.page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                    )
+                    metrics[tab] = {
+                        selector: self.page.locator(selector).bounding_box()
+                        for selector in (".brand", "h1", "main")
+                    }
+                baseline = metrics["home"]
+                for tab in ("subscriptions", "settings"):
+                    for selector, keys in (
+                        (".brand", ("x", "y")),
+                        ("h1", ("x", "y")),
+                        ("main", ("x", "width")),
+                    ):
+                        for key in keys:
+                            self.assertAlmostEqual(
+                                metrics[tab][selector][key],
+                                baseline[selector][key],
+                                places=1,
+                                msg=f"{tab} {selector}.{key} differs from home",
+                            )
+
 
 if __name__ == "__main__":
     import logging
