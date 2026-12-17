@@ -147,6 +147,11 @@ def _yearly_cny(
     )
 
 
+def is_multi_year_period(billing_cycle: str, billing_interval: int = 1) -> bool:
+    """Return True when a single billing period spans strictly more than one year."""
+    return billing_interval > YEARLY_MULTIPLIERS[billing_cycle]
+
+
 def build_subscription_item(
     subscription: SubscriptionConfig,
     remind_before_days: int,
@@ -171,6 +176,9 @@ def build_subscription_item(
         "category": subscription.category,
         "billing_cycle": subscription.billing_cycle,
         "billing_interval": subscription.billing_interval,
+        "is_multi_year": is_multi_year_period(
+            subscription.billing_cycle, subscription.billing_interval
+        ),
         "payment_date": payment_iso,
         "period_start": period_start.isoformat(),
         "renewal_date": renewal_iso,

@@ -586,6 +586,28 @@ class WebTests(unittest.TestCase):
                         "currency": "USD",
                         "notify_enabled": True,
                     },
+                    {
+                        "id": "e" * 32,
+                        "name": "三年外币",
+                        "category": "多年与自定义",
+                        "billing_cycle": "year",
+                        "billing_interval": 3,
+                        "payment_date": "2024-01-01",
+                        "amount": 60,
+                        "currency": "USD",
+                        "notify_enabled": True,
+                    },
+                    {
+                        "id": "f" * 32,
+                        "name": "十二月本币",
+                        "category": "多年与自定义",
+                        "billing_cycle": "month",
+                        "billing_interval": 12,
+                        "payment_date": "2024-01-01",
+                        "amount": 240,
+                        "currency": "CNY",
+                        "notify_enabled": True,
+                    },
                 ],
             }
         ]
@@ -596,10 +618,13 @@ class WebTests(unittest.TestCase):
         self.assertIn("/ 3 年", html)
         self.assertIn("年均 ¥100.00", html)
         self.assertIn("/ 6 个月", html)
-        self.assertIn("约 ¥300.00 / 6 个月 · 年均 ¥600.00", html)
+        self.assertIn("约 ¥300.00 / 6 个月</span>", html)
+        self.assertNotIn("年均 ¥600.00", html)
         self.assertIn("约 ¥100.00 / 年</span>", html)
+        self.assertIn("约 ¥300.00 / 3 年 · 年均 ¥100.00</span>", html)
         self.assertIn("/ 年", html)
         self.assertNotIn("年均 ¥120.00", html)
+        self.assertNotIn("年均 ¥240.00", html)
 
         subs_html = self.get("/?page=subscriptions").text
         self.assertIn('name="billing_interval"', subs_html)

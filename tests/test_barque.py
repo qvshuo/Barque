@@ -21,6 +21,7 @@ from app.subscriptions import (
     current_period_start,
     cycle_counts_in_monthly_due,
     cycle_needs_reminder,
+    is_multi_year_period,
     next_renewal_date,
     resolve_cycle_state,
     summarize_dashboard,
@@ -164,32 +165,41 @@ class BillingTests(unittest.TestCase):
 
     def test_multi_interval_calendar_boundaries_and_rollover(self):
         cases = [
-            ("2024-01-01", "year", 3, "2025-01-01", "2027-01-01"),
-            ("2024-01-01", "year", 3, "2027-01-01", "2027-01-01"),
-            ("2024-01-01", "year", 3, "2027-01-02", "2030-01-01"),
-            ("2024-02-29", "year", 4, "2025-02-28", "2028-02-29"),
-            ("2024-01-31", "month", 6, "2024-03-01", "2024-07-31"),
-            ("2024-01-31", "month", 6, "2024-08-01", "2025-01-31"),
-            ("2024-01-31", "quarter", 2, "2024-05-01", "2024-07-31"),
-            ("2024-12-30", "week", 2, "2025-01-01", "2025-01-13"),
+            ("2024-01-01", "year", 3, "2025-01-01", "2024-01-01", "2027-01-01"),
+            ("2024-01-01", "year", 3, "2027-01-01", "2024-01-01", "2027-01-01"),
+            ("2024-01-01", "year", 3, "2027-01-02", "2027-01-01", "2030-01-01"),
+            ("2024-02-29", "year", 4, "2025-02-28", "2024-02-29", "2028-02-29"),
+            ("2024-02-29", "year", 3, "2025-03-01", "2024-02-29", "2027-02-28"),
+            ("2024-01-31", "month", 6, "2024-03-01", "2024-01-31", "2024-07-31"),
+            ("2024-01-31", "month", 6, "2024-08-01", "2024-07-31", "2025-01-31"),
+            ("2024-01-31", "quarter", 2, "2024-05-01", "2024-01-31", "2024-07-31"),
+            ("2024-12-30", "week", 2, "2025-01-01", "2024-12-30", "2025-01-13"),
         ]
-        for anchor, cycle, interval, today, expected in cases:
+        for anchor, cycle, interval, today, expected_start, expected_renewal in cases:
             with self.subTest(anchor=anchor, cycle=cycle, interval=interval, today=today):
                 anchor_d = date.fromisoformat(anchor)
-                expected_d = date.fromisoformat(expected)
+                expected_d = date.fromisoformat(expected_renewal)
                 self.assertEqual(
                     next_renewal_date(anchor_d, cycle, date.fromisoformat(today), interval),
                     expected_d,
                 )
                 self.assertEqual(
                     current_period_start(anchor_d, cycle, expected_d, interval),
-                    add_cycles(
-                        anchor_d,
-                        cycle,
-                        max(0, 1 if expected_d > add_cycles(anchor_d, cycle, 1, interval) else 0),
-                        interval,
-                    ),
+                    date.fromisoformat(expected_start),
                 )
+        for cycle, interval, expected in (
+            ("year", 1, False),
+            ("year", 2, True),
+            ("quarter", 4, False),
+            ("quarter", 5, True),
+            ("month", 6, False),
+            ("month", 12, False),
+            ("month", 13, True),
+            ("week", 52, False),
+            ("week", 53, True),
+        ):
+            with self.subTest(cycle=cycle, interval=interval):
+                self.assertEqual(is_multi_year_period(cycle, interval), expected)
 
     def test_multi_year_annualized_cost_and_final_expiry_reminder(self):
         sub = subscription(
