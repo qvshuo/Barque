@@ -592,6 +592,8 @@ class WebTests(unittest.TestCase):
         subs_html = self.get("/?page=subscriptions").text
         self.assertIn('name="billing_interval"', subs_html)
         self.assertIn('aria-label="周期数"', subs_html)
+        self.assertIn(">月</option>", subs_html)
+        self.assertNotIn(">个月</option>", subs_html)
 
         for bad in (0, 101, "2"):
             bad_groups = self.db.get_subscription_groups()

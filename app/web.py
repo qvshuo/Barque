@@ -28,15 +28,15 @@ from app.scheduler import Scheduler, today_in_timezone
 from app.subscriptions import toggle_subscription_renewal
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-CYCLE_UNITS = {"week": "周", "month": "个月", "quarter": "季度", "year": "年"}
-_SINGLE_UNITS = {"week": "周", "month": "月", "quarter": "季度", "year": "年"}
+CYCLE_UNITS = {"week": "周", "month": "月", "quarter": "季度", "year": "年"}
+_MULTI_UNITS = {**CYCLE_UNITS, "month": "个月"}
 
 
 def cycle_label(billing_cycle: str, billing_interval: int = 1) -> str:
     """Format a billing cycle unit for display on dashboard cards."""
     if billing_interval == 1:
-        return _SINGLE_UNITS[billing_cycle]
-    return f"{billing_interval} {CYCLE_UNITS[billing_cycle]}"
+        return CYCLE_UNITS[billing_cycle]
+    return f"{billing_interval} {_MULTI_UNITS[billing_cycle]}"
 
 
 _SYMBOLS = {"CNY": "¥", "USD": "US$", "EUR": "€", "GBP": "£", "JPY": "JP¥", "HKD": "HK$"}
