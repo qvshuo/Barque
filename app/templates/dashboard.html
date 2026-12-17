@@ -47,7 +47,7 @@
                 {% if item.amount_cny is none %}
                   <span data-rate-status="{{ item.rate_status }}" title="{{ '汇率源暂不支持该币种换算' if item.rate_status == 'unsupported' else '将在下次后台同步时更新汇率' }}">汇率待更新</span>
                 {% else %}
-                  <span data-rate-status="{{ item.rate_status }}">约 {{ item.amount_cny|money }}{% if item.billing_interval > 1 %} · 年均 {{ item.yearly_estimated_cny|money }}{% endif %}</span>
+                  <span data-rate-status="{{ item.rate_status }}">约 {{ item.amount_cny|money }} / {{ cycle_label(item.billing_cycle, item.billing_interval) }}{% if item.billing_interval > 1 %} · 年均 {{ item.yearly_estimated_cny|money }}{% endif %}</span>
                 {% endif %}
               {% elif item.billing_interval > 1 and item.yearly_estimated_cny is not none %}
                 <span>年均 {{ item.yearly_estimated_cny|money }}</span>

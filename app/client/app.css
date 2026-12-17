@@ -101,8 +101,6 @@ label { display: flex; flex-direction: column; gap: 8px; font-weight: 500; min-w
 label.row { flex-direction: row; }
 .notify-toggle { justify-content: flex-start; width: fit-content; }
 .row > label { flex: 1; }
-.field-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.field-hint { line-height: 1.4; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .form-grid .select { width: 100%; }
 .cycle-field { display: flex; flex-direction: column; gap: 8px; min-width: 0; }

@@ -714,7 +714,7 @@ class BrowserTests(unittest.TestCase):
         self.assertIsNone(self.page.evaluate("window.xss"))
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
         self.navigate("设置")
-        self.page.get_by_label("提前提醒", exact=True).fill("366")
+        self.page.get_by_label("提前提醒天数", exact=True).fill("366")
         self.assertFalse(
             self.page.locator("#settings-form").evaluate("form => form.checkValidity()")
         )

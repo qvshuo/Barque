@@ -22,10 +22,7 @@
         </label>
         <div class="form-grid">
           {{ field('提醒时间','reminder_time',settings.reminder_time,'time',{'required': True}) }}
-          <div class="field-group">
-            {{ field('提前提醒','remind_before_days',settings.remind_before_days,'number',{'required': True, 'min': '0', 'max': '365', 'step': '1', 'aria-describedby': 'remind-days-hint'}) }}
-            <span class="muted field-hint" id="remind-days-hint">到期前多少天开始提醒（天）</span>
-          </div>
+          {{ field('提前提醒天数','remind_before_days',settings.remind_before_days,'number',{'required': True, 'min': '0', 'max': '365', 'step': '1'}) }}
         </div>
         <button type="button" class="btn" data-variant="outline" id="test-notification">测试通知</button>
       </section>

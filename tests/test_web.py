@@ -575,6 +575,17 @@ class WebTests(unittest.TestCase):
                         "currency": "CNY",
                         "notify_enabled": True,
                     },
+                    {
+                        "id": "d" * 32,
+                        "name": "单年外币",
+                        "category": "多年与自定义",
+                        "billing_cycle": "year",
+                        "billing_interval": 1,
+                        "payment_date": "2024-01-01",
+                        "amount": 20,
+                        "currency": "USD",
+                        "notify_enabled": True,
+                    },
                 ],
             }
         ]
@@ -585,7 +596,8 @@ class WebTests(unittest.TestCase):
         self.assertIn("/ 3 年", html)
         self.assertIn("年均 ¥100.00", html)
         self.assertIn("/ 6 个月", html)
-        self.assertIn("约 ¥300.00 · 年均 ¥600.00", html)
+        self.assertIn("约 ¥300.00 / 6 个月 · 年均 ¥600.00", html)
+        self.assertIn("约 ¥100.00 / 年</span>", html)
         self.assertIn("/ 年", html)
         self.assertNotIn("年均 ¥120.00", html)
 
@@ -594,6 +606,10 @@ class WebTests(unittest.TestCase):
         self.assertIn('aria-label="周期数"', subs_html)
         self.assertIn(">月</option>", subs_html)
         self.assertNotIn(">个月</option>", subs_html)
+
+        settings_html = self.get("/?page=settings").text
+        self.assertIn("提前提醒天数", settings_html)
+        self.assertNotIn("到期前多少天开始提醒", settings_html)
 
         for bad in (0, 101, "2"):
             bad_groups = self.db.get_subscription_groups()
