@@ -156,9 +156,9 @@ def build_subscription_item(
     subscription: SubscriptionConfig,
     remind_before_days: int,
     rates_cache: dict,
-    amount_to_cny,
     today: date,
     renewed_cycles: dict | None = None,
+    amount_to_cny=convert_to_cny,
 ) -> dict:
     payment_date = date.fromisoformat(subscription.payment_date)
     renewal_date, period_start, days_left, progress_percent, visual_progress = _period_metrics(
@@ -180,7 +180,6 @@ def build_subscription_item(
             subscription.billing_cycle, subscription.billing_interval
         ),
         "payment_date": payment_iso,
-        "period_start": period_start.isoformat(),
         "renewal_date": renewal_iso,
         "days_left": days_left,
         "progress_percent": progress_percent,
@@ -214,15 +213,15 @@ def _totals(items: list[dict], today_month: str) -> tuple[int, float, float]:
 def build_dashboard(
     config: Config,
     rates_cache: dict,
-    amount_to_cny,
     today: date,
     last_check_at: str | None = None,
     renewed_cycles: dict | None = None,
+    amount_to_cny=convert_to_cny,
 ) -> dict:
     renewed_cycles = renewed_cycles or {}
     items = [
         build_subscription_item(
-            sub, config.app.remind_before_days, rates_cache, amount_to_cny, today, renewed_cycles
+            sub, config.app.remind_before_days, rates_cache, today, renewed_cycles, amount_to_cny
         )
         for sub in config.subscriptions
     ]
@@ -244,9 +243,7 @@ def build_dashboard(
     return {
         "summary": {
             "total_subscription_count": len(items),
-            "total_category_count": len(category_groups),
             "expiring_subscription_count": expiring,
-            "remind_before_days": config.app.remind_before_days,
             "monthly_due_cny": monthly_due,
             "yearly_estimated_cny": yearly_est,
             "last_check_at": last_check_at,
@@ -254,41 +251,6 @@ def build_dashboard(
         },
         "category_groups": category_groups,
     }
-
-
-def summarize_dashboard(
-    config: Config,
-    rates_cache: dict,
-    today: date,
-    renewed_cycles: dict | None = None,
-    amount_to_cny=convert_to_cny,
-) -> tuple[int, float, float]:
-    """Compute lightweight summary totals without building full card payloads."""
-    renewed = renewed_cycles or {}
-    today_month = today.isoformat()[:7]
-    remind_before_days = config.app.remind_before_days
-    expiring = 0
-    monthly = 0.0
-    yearly = 0.0
-    for sub in config.subscriptions:
-        payment_date = date.fromisoformat(sub.payment_date)
-        renewal_date = next_renewal_date(
-            payment_date, sub.billing_cycle, today, sub.billing_interval
-        )
-        days_left = (renewal_date - today).days
-        is_paid = is_cycle_renewed(
-            renewed, sub.id, payment_date.isoformat(), renewal_date.isoformat()
-        )
-        state = resolve_cycle_state(days_left, is_paid, remind_before_days)
-        if cycle_needs_reminder(state):
-            expiring += 1
-        amount_cny = amount_to_cny(sub.amount, sub.currency, rates_cache)
-        if amount_cny is None:
-            continue
-        if renewal_date.isoformat()[:7] == today_month and cycle_counts_in_monthly_due(state):
-            monthly += amount_cny
-        yearly += _yearly_cny(amount_cny, sub.billing_cycle, sub.billing_interval) or 0.0
-    return expiring, round(monthly, 2), round(yearly, 2)
 
 
 def toggle_subscription_renewal(
@@ -322,18 +284,22 @@ def toggle_subscription_renewal(
     if persist_renewal is not None:
         persist_renewal(key, renewed)
     updated_renewals = dict(renewals) | {key: renewed}
-    expiring_count, monthly_due_cny, yearly_estimated_cny = summarize_dashboard(
-        config, rates_cache, today, updated_renewals, amount_to_cny=amount_to_cny
-    )
+    summary = build_dashboard(
+        config,
+        rates_cache,
+        today,
+        renewed_cycles=updated_renewals,
+        amount_to_cny=amount_to_cny,
+    )["summary"]
     state = resolve_cycle_state(days_left, renewed, config.app.remind_before_days)
     return _button_state_for(state) | {
         "renewed": renewed,
         "visual_progress_percent": visual_progress,
         "summary": {
-            "total_subscription_count": len(config.subscriptions),
-            "expiring_subscription_count": expiring_count,
-            "monthly_due_cny": monthly_due_cny,
-            "yearly_estimated_cny": yearly_estimated_cny,
+            "total_subscription_count": summary["total_subscription_count"],
+            "expiring_subscription_count": summary["expiring_subscription_count"],
+            "monthly_due_cny": summary["monthly_due_cny"],
+            "yearly_estimated_cny": summary["yearly_estimated_cny"],
         },
     }
 

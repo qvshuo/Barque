@@ -27,7 +27,7 @@ def main() -> None:
     )
     database = Database(data_dir)
     scheduler = Scheduler(database)
-    app = create_app(database, scheduler, initial_password=os.environ.get("BARQUE_PASSWORD"))
+    app = create_app(database, scheduler)
     trust_proxy = os.environ.get("BARQUE_TRUST_PROXY") == "1"
     server = create_server(
         app,

@@ -6,7 +6,7 @@
     <fieldset>
       <div id="groups">
         {% for entry in groups.categories %}
-          {{ group(entry) }}
+          {{ group(entry, loop.first, loop.last) }}
         {% endfor %}
       </div>
       <button class="btn" data-variant="outline" type="button" data-action="add-group">

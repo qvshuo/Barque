@@ -1,5 +1,5 @@
 {% macro field(label, name, value='', type='text', attrs={}) %}
-  <label>{{ label }}<input class="input" name="{{ name }}" type="{{ type }}" value="{{ value }}"{% for key, value in attrs.items() %} {{ key }}="{{ value }}"{% endfor %}></label>
+  <label>{{ label }}<input class="input" name="{{ name }}" type="{{ type }}" value="{{ value }}"{% for key, val in attrs.items() %}{% if val is sameas true %} {{ key }}{% elif val is not sameas false %} {{ key }}="{{ val }}"{% endif %}{% endfor %}></label>
 {% endmacro %}
 {% macro order(name, first=false, last=false) %}
   <div class="order">
@@ -20,9 +20,9 @@
     </button>
   </div>
 {% endmacro %}
-{% macro subscription(item) %}
+{% macro subscription(item, first=false, last=false) %}
   <div class="editor" role="group" aria-label="{{ item.name or '新订阅' }}" data-id="{{ item.id }}">
-    <div class="row">{{ field('名称', 'name', item.name, attrs={'required': True, 'maxlength': '200', 'placeholder': '例如：iCloud+'}) }}{{ order(item.name or '新订阅') }}</div>
+    <div class="row">{{ field('名称', 'name', item.name, attrs={'required': True, 'maxlength': '200', 'placeholder': '例如：iCloud+'}) }}{{ order(item.name or '新订阅', first, last) }}</div>
     <div class="form-grid">
       <div class="cycle-field">
         <span class="field-label">计费周期</span>
@@ -41,10 +41,10 @@
     <label class="row notify-toggle">提醒<input type="checkbox" class="input" role="switch" name="notify_enabled"{% if item.notify_enabled %} checked{% endif %}></label>
   </div>
 {% endmacro %}
-{% macro group(group) %}
+{% macro group(group, first=false, last=false) %}
   <section class="card editor-group" role="region" aria-label="{{ group.name or '新分类' }}">
-    <div class="row">{{ field('分类','category',group.name,attrs={'required': True, 'maxlength': '100'}) }}{{ order((group.name or '新分类') + ' 分类') }}</div>
-    <div class="editors">{% for item in group.subscriptions %}{{ subscription(item) }}{% endfor %}</div>
+    <div class="row">{{ field('分类','category',group.name,attrs={'required': True, 'maxlength': '100'}) }}{{ order((group.name or '新分类') + ' 分类', first, last) }}</div>
+    <div class="editors">{% for item in group.subscriptions %}{{ subscription(item, loop.first, loop.last) }}{% endfor %}</div>
     <button class="btn" data-variant="outline" type="button" data-action="add-subscription">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M12 5v14M5 12h14" />

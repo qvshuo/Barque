@@ -14,10 +14,9 @@
 git clone https://github.com/qvshuo/Barque.git --depth=1
 cd Barque
 cp docker-compose.example.yml docker-compose.yml
-# 编辑 docker-compose.yml，修改 BARQUE_PASSWORD
 docker compose up -d --build
 ```
 
-打开 `http://localhost:8080`，登录后在「设置」页填写 Bark 推送地址即可。
+打开 `http://localhost:8080`，在「设置」页填写 Bark 推送地址即可。
 
 更多说明（页面功能、HTTPS 反向代理配置、本地开发与测试）见 [配置与运行规范](docs/configuration.md)。

@@ -33,7 +33,6 @@ body[data-page="error"] main { max-width: 520px; }
 .brand img { object-fit: contain; }
 nav { display: flex; gap: 4px; margin-left: auto; }
 nav a[aria-current] { background: var(--secondary); color: var(--foreground); }
-.nav-divider { width: 1px; height: 16px; background: var(--border); flex-shrink: 0; }
 
 .muted { font-size: 12px; color: var(--muted-foreground); font-weight: 400; }
 .card { padding: 24px; }
@@ -150,12 +149,6 @@ label.row { flex-direction: row; }
 #settings-form .backup { justify-content: flex-start; }
 #settings-form #test-notification { align-self: flex-start; }
 
-.login { display: flex; align-items: center; justify-content: center; min-height: 100dvh; }
-.login-card { width: 100%; max-width: 360px; padding: 28px 24px; gap: 20px; }
-.login-brand { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; }
-.login-brand h1 { font-size: 20px; margin: 0; }
-.login-card form { display: flex; flex-direction: column; gap: 12px; }
-
 .error-card { align-items: flex-start; gap: 16px; }
 .error-card .error { margin: 0; }
 
@@ -179,9 +172,6 @@ label.row { flex-direction: row; }
   box-shadow: var(--shadow-floating);
 }
 #feedback[data-error] { color: var(--destructive); }
-
-#reauth-open { position: fixed; right: 24px; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); z-index: 20; }
-#reauth form { display: grid; gap: 16px; }
 
 @media (prefers-color-scheme: dark) {
   :root {
@@ -214,7 +204,7 @@ label.row { flex-direction: row; }
 
 @media (pointer: coarse) {
   .renew::after { content: ""; position: absolute; inset: -7px -4px; }
-  #logout, .order .btn { min-width: 44px; min-height: 44px; }
+  .order .btn { min-width: 44px; min-height: 44px; }
 }
 
 @media (max-width: 639px) {

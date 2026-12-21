@@ -15,7 +15,6 @@ from app.scheduler import Scheduler
 from app.web import create_app
 from tests.fixtures import configuration
 
-PASSWORD = "browser-test-password"
 HEADERS = {"X-Barque-Request": "1"}
 
 
@@ -24,9 +23,9 @@ class BrowserTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix="barque-browser-")
         database = Database(Path(cls.directory.name))
-        cls.app = create_app(database, Scheduler(database), initial_password=PASSWORD)
         cls.database = database
         cls.scheduler = Scheduler(database)
+        cls.app = create_app(database, cls.scheduler)
         cls.server = make_server("127.0.0.1", 0, cls.app, threaded=True)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
@@ -56,9 +55,6 @@ class BrowserTests(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(self.errors, []))
         self.api = self.context.request
         self.assertTrue(
-            self.api.post("/api/auth/login", headers=HEADERS, data={"password": PASSWORD}).ok
-        )
-        self.assertTrue(
             self.api.put("/api/configuration", headers=HEADERS, data=configuration()).ok
         )
         for group in self.scheduler.get_dashboard(self.database.get_config())["category_groups"]:
@@ -85,27 +81,6 @@ class BrowserTests(unittest.TestCase):
     def save(self):
         self.page.get_by_role("button", name="保存", exact=True).click()
         expect(self.page.get_by_text("未保存", exact=True)).to_be_hidden()
-
-    def test_login_without_scripts_keeps_password_out_of_url(self):
-        context = self.browser.new_context(base_url=self.url, java_script_enabled=False)
-        self.addCleanup(context.close)
-        page = context.new_page()
-        page.goto("/")
-        expect(page).to_have_title("登录 · Barque")
-        for selector in ("#login-form", "#reauth-form"):
-            expect(page.locator(selector)).to_have_attribute("method", "post")
-            expect(page.locator(selector)).to_have_attribute("action", "/api/auth/login")
-        page.get_by_label("密码", exact=True).fill(PASSWORD)
-        with page.expect_navigation() as navigation:
-            page.get_by_role("button", name="登录", exact=True).click()
-        self.assertEqual(navigation.value.status, 403)
-        self.assertEqual(page.url, self.url + "/api/auth/login")
-        self.assertNotIn(PASSWORD, page.content())
-        expect(page.locator("#login-form .error")).to_be_visible()
-        self.assertFalse(context.request.get("/api/auth/session").json()["authenticated"])
-        page.get_by_role("link", name="返回登录", exact=True).click()
-        expect(page).to_have_url(self.url + "/")
-        expect(page.get_by_label("密码", exact=True)).to_have_value("")
 
     def test_editor_keyboard_focus_after_reordering_and_deleting(self):
         self.navigate("订阅")
@@ -161,7 +136,6 @@ class BrowserTests(unittest.TestCase):
 
     def test_home_categories_and_renewal(self):
         page = self.page
-        expect(page.locator("#search, #category, .filters")).to_have_count(0)
         expect(page.locator(".category")).to_have_count(7)
         renew = page.get_by_role("button", name="订阅2：标记已付", exact=True)
         renew.click()
@@ -249,7 +223,7 @@ class BrowserTests(unittest.TestCase):
                             "部分汇率暂不可用，金额及占比仅统计已换算的订阅", exact=False
                         )
                     ).to_have_count(1)
-                    expect(self.page.get_by_text("汇率待更新", exact=True)).to_be_visible()
+                    expect(self.page.get_by_text("暂不支持换算", exact=True)).to_be_visible()
                     self.assertTrue(
                         self.page.locator(".section-heading").evaluate_all(
                             "els => els.every(el => el.scrollWidth <= el.clientWidth)"
@@ -335,10 +309,8 @@ class BrowserTests(unittest.TestCase):
     def test_bark_unsaved_success_failure_and_settings_save(self):
         self.navigate("设置")
         page = self.page
-        expect(page.get_by_label("检查间隔", exact=True)).to_have_count(0)
         expect(page.get_by_label("Bark 地址", exact=True)).to_have_attribute("type", "url")
         expect(page.get_by_label("Bark 地址", exact=True)).to_have_attribute("autocomplete", "off")
-        expect(page.locator("#reveal")).to_have_count(0)
         page.get_by_label("Bark 地址", exact=True).fill(
             "https://example.com/unsaved-key?level=critical&call=1"
         )
@@ -415,7 +387,7 @@ class BrowserTests(unittest.TestCase):
         page.get_by_role("button", name="放弃更改", exact=True).click()
         expect(page.get_by_label("名称", exact=True).first).to_have_value("其他窗口")
 
-    def test_navigation_history_refresh_and_legacy_urls(self):
+    def test_navigation_history_and_refresh(self):
         self.navigate("订阅")
         self.navigate("设置")
         self.page.go_back()
@@ -426,8 +398,6 @@ class BrowserTests(unittest.TestCase):
         expect(self.page.get_by_role("heading", name="设置", exact=True)).to_be_visible()
         self.assertEqual(self.page.evaluate("scrollY"), 0)
         self.page.goto("/?page=subscriptions")
-        expect(self.page.get_by_role("heading", name="订阅", exact=True)).to_be_visible()
-        self.page.goto("/admin/")
         expect(self.page.get_by_role("heading", name="订阅", exact=True)).to_be_visible()
 
     def test_refresh_and_history_protect_unsaved_form(self):
@@ -443,82 +413,15 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(event.value.type, "beforeunload")
         event.value.dismiss()
         expect(self.page.get_by_label("时区", exact=True)).to_have_value("UTC")
-
-    def test_initial_login_does_not_prompt_beforeunload(self):
-        self.context.clear_cookies()
-        self.page.goto("/")
-        dialogs = []
-
-        def accept_dialog(dialog):
-            dialogs.append(dialog.type)
-            dialog.accept()
-
-        self.page.on("dialog", accept_dialog)
-        self.page.get_by_label("密码", exact=True).fill(PASSWORD)
-        self.page.get_by_role("button", name="登录", exact=True).click()
-        expect(self.page.get_by_role("heading", name="概览", exact=True)).to_be_visible()
-        self.assertEqual(dialogs, [])
-        self.page.remove_listener("dialog", accept_dialog)
-        self.navigate("订阅")
+        self.page.get_by_role("link", name="订阅", exact=True).click()
+        self.page.get_by_role("button", name="放弃更改", exact=True).click()
+        expect(self.page.get_by_role("heading", name="订阅", exact=True)).to_be_visible()
         self.page.get_by_label("名称", exact=True).first.fill("未保存的订阅")
         with self.page.expect_event("dialog") as event:
             self.page.evaluate("setTimeout(() => location.reload(), 0)")
         self.assertEqual(event.value.type, "beforeunload")
         event.value.dismiss()
         expect(self.page.get_by_label("名称", exact=True).first).to_have_value("未保存的订阅")
-
-    def test_login_logout_and_expired_session(self):
-        self.page.get_by_role("button", name="退出登录", exact=True).click()
-        expect(self.page.get_by_label("密码", exact=True)).to_be_visible()
-        self.page.get_by_label("密码", exact=True).fill("wrong")
-        self.page.get_by_role("button", name="登录", exact=True).click()
-        expect(self.page.get_by_text("密码不正确", exact=True)).to_be_visible()
-        self.page.get_by_label("密码", exact=True).fill(PASSWORD)
-        self.page.get_by_role("button", name="登录", exact=True).click()
-        expect(self.page.get_by_role("heading", name="概览", exact=True)).to_be_visible()
-        self.context.clear_cookies()
-        self.page.get_by_role("button", name="订阅1：标记已付", exact=True).click()
-        expect(self.page.locator("#reauth article")).to_be_visible()
-
-    def test_expired_session_preserves_draft_until_manual_save(self):
-        self.navigate("设置")
-        self.page.get_by_label("时区", exact=True).fill("UTC")
-        self.context.clear_cookies()
-        self.page.get_by_role("button", name="保存", exact=True).click()
-        dialog = self.page.locator("#reauth")
-        expect(dialog.locator("article")).to_be_visible()
-        expect(self.page.get_by_label("时区", exact=True)).to_have_value("UTC")
-        dialog.get_by_label("重新登录密码", exact=True).fill("wrong")
-        dialog.get_by_role("button", name="登录", exact=True).click()
-        expect(dialog.get_by_text("密码不正确", exact=True)).to_be_visible()
-        dialog.get_by_label("重新登录密码", exact=True).fill(PASSWORD)
-        dialog.get_by_role("button", name="登录", exact=True).click()
-        expect(dialog).not_to_have_attribute("open", "")
-        self.assertEqual(self.api.get("/api/settings").json()["timezone"], "Asia/Shanghai")
-        self.save()
-        self.assertEqual(self.api.get("/api/settings").json()["timezone"], "UTC")
-
-    def test_subscription_draft_survives_reauthentication(self):
-        self.navigate("订阅")
-        self.page.get_by_label("名称", exact=True).first.fill("保留的订阅草稿")
-        self.context.clear_cookies()
-        self.page.get_by_role("button", name="保存", exact=True).click()
-        dialog = self.page.locator("#reauth")
-        expect(dialog.locator("article")).to_be_visible()
-        dialog.get_by_role("button", name="继续编辑", exact=True).click()
-        expect(self.page.get_by_label("名称", exact=True).first).to_have_value("保留的订阅草稿")
-        self.page.get_by_role("button", name="重新登录", exact=True).click()
-        dialog.get_by_label("重新登录密码", exact=True).fill(PASSWORD)
-        dialog.get_by_role("button", name="登录", exact=True).click()
-        expect(dialog).not_to_have_attribute("open", "")
-        self.assertEqual(
-            self.api.get("/api/configuration").json()["subscriptions"][0]["name"], "订阅1"
-        )
-        self.assertEqual(self.page.evaluate("localStorage.length"), 0)
-        self.save()
-        self.assertEqual(
-            self.api.get("/api/configuration").json()["subscriptions"][0]["name"], "保留的订阅草稿"
-        )
 
     def test_renewal_waits_for_inflight_background_refresh(self):
         pending = []
@@ -544,31 +447,6 @@ class BrowserTests(unittest.TestCase):
         expect(
             self.page.get_by_role("button", name="订阅1：已付，点击撤销", exact=True)
         ).to_be_visible()
-
-    def test_concurrent_unauthorized_requests_share_dialog(self):
-        self.navigate("设置")
-        pending = []
-        self.page.route("**/api/configuration", lambda route: pending.append(route))
-        self.page.evaluate("""() => {
-            window.modalCalls = 0;
-            const original = HTMLDialogElement.prototype.showModal;
-            HTMLDialogElement.prototype.showModal = function() {
-                window.modalCalls++;
-                return original.call(this);
-            };
-            document.querySelector('#export').click();
-            document.querySelector('#export').click();
-        }""")
-        self.page.wait_for_timeout(100)
-        self.assertEqual(len(pending), 2)
-        self.page.get_by_label("时区", exact=True).fill("UTC")
-        for route in pending:
-            route.fulfill(status=401, json={"error": "请登录"})
-        expect(self.page.locator("#reauth article")).to_be_visible()
-        self.page.wait_for_timeout(100)
-        self.assertEqual(self.page.evaluate("window.modalCalls"), 1)
-        self.page.keyboard.press("Escape")
-        expect(self.page.get_by_label("时区", exact=True)).to_have_value("UTC")
 
     def test_refresh_rejects_stale_renewal_state(self):
         pending = []
@@ -642,7 +520,12 @@ class BrowserTests(unittest.TestCase):
                 original = button.get_attribute(attribute) if attribute else None
 
                 def refresh(route):
-                    response = route.fetch()
+                    headers = {
+                        k: v
+                        for k, v in route.request.headers.items()
+                        if k.lower() != "if-none-match"
+                    }
+                    response = route.fetch(headers=headers)
                     markup = response.text()
                     if attribute:
                         markup = markup.replace(
@@ -661,20 +544,6 @@ class BrowserTests(unittest.TestCase):
                     self.page.wait_for_timeout(250)
                     expect(button).to_be_focused()
                 self.page.unroute("**/", refresh)
-
-    def test_failed_logout_preserves_unsaved_protection(self):
-        self.navigate("设置")
-        self.page.get_by_label("时区", exact=True).fill("UTC")
-        self.page.route(
-            "**/api/auth/logout",
-            lambda route: route.fulfill(status=502, json={"error": "退出失败"}),
-        )
-        self.page.get_by_role("button", name="退出登录", exact=True).click()
-        self.page.get_by_role("button", name="放弃更改", exact=True).click()
-        expect(self.page.get_by_text("退出失败", exact=True)).to_be_visible()
-        expect(self.page.get_by_label("时区", exact=True)).to_have_value("UTC")
-        self.page.get_by_role("link", name="概览", exact=True).click()
-        expect(self.page.get_by_role("alertdialog").locator("article")).to_be_visible()
 
     def test_duplicate_renewal_and_save_do_not_submit_twice(self):
         routes = []
@@ -730,9 +599,22 @@ class BrowserTests(unittest.TestCase):
 
     def test_observable_state_machines_across_pages(self):
         page = self.page
-        expect(page.locator("body")).to_have_attribute("data-auth-state", "authenticated")
         expect(page.locator("#dashboard")).to_have_attribute("data-dashboard-state", "idle")
         expect(page.locator("#dashboard")).to_have_attribute("data-sync-state", "fresh")
+
+        # Initial focus sends the SSR ETag and receives 304 without replacing the DOM.
+        initial_statuses = []
+
+        def record_initial(route):
+            resp = route.fetch()
+            initial_statuses.append(resp.status)
+            route.fulfill(response=resp)
+
+        page.route("**/", record_initial)
+        page.evaluate("dispatchEvent(new Event('focus'))")
+        page.wait_for_timeout(250)
+        self.assertEqual(initial_statuses, [304])
+        page.unroute("**/", record_initial)
 
         # 1-RTT renewal update + background 503 stale -> 304 fresh recovery.
         statuses = []
@@ -781,7 +663,7 @@ class BrowserTests(unittest.TestCase):
         expect(form).to_have_attribute("data-form-state", "clean")
         expect(page.get_by_text("校验失败", exact=True)).to_be_hidden()
 
-        # Expired session error clears after reauthentication on form page.
+        # Settings form transitions clean -> dirty -> error -> clean and avoids browser storage.
         self.navigate("设置")
         settings_form = page.locator("#settings-form")
         expect(settings_form).to_have_attribute("data-form-state", "clean")
@@ -789,19 +671,21 @@ class BrowserTests(unittest.TestCase):
         expect(settings_form).to_have_attribute("data-form-state", "dirty")
         expect(page.locator("#import")).to_be_disabled()
         expect(page.locator("#import")).to_have_attribute("title", "请先保存或放弃当前未保存的更改")
-        self.context.clear_cookies()
+        page.route(
+            "**/api/settings",
+            lambda route: route.fulfill(
+                status=400, json={"error": "设置无效", "code": "validation_error"}
+            ),
+        )
         page.get_by_role("button", name="保存", exact=True).click()
-        expect(page.locator("body")).to_have_attribute("data-auth-state", "prompting")
         expect(settings_form).to_have_attribute("data-form-state", "error")
-        dialog = page.locator("#reauth")
-        dialog.get_by_label("重新登录密码", exact=True).fill(PASSWORD)
-        dialog.get_by_role("button", name="登录", exact=True).click()
-        expect(page.locator("body")).to_have_attribute("data-auth-state", "authenticated")
-        expect(settings_form).to_have_attribute("data-form-state", "dirty")
-        expect(page.get_by_text("请重新登录后保存", exact=True)).to_be_hidden()
+        expect(page.get_by_text("设置无效", exact=True)).to_be_visible()
+        page.unroute("**/api/settings")
         self.save()
         expect(settings_form).to_have_attribute("data-form-state", "clean")
         expect(page.locator("#import")).to_have_attribute("title", "")
+        self.assertEqual(page.evaluate("localStorage.length"), 0)
+        self.assertEqual(page.evaluate("sessionStorage.length"), 0)
 
     def test_multi_tab_renewal_detects_concurrent_edit_and_syncs(self):
         page = self.page

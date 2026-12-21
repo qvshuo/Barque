@@ -2,9 +2,6 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const page = document.body.dataset.page;
 const form = $("#management, #settings-form");
-const reauth = $("#reauth");
-const reauthOpen = $("#reauth-open");
-const reauthForm = $("#reauth-form");
 let noticeTimer;
 
 class ApiError extends Error {
@@ -25,25 +22,6 @@ function feedback(message, error = false) {
   }, 6000);
 }
 
-let authState = page === "login" ? "unauthenticated" : "authenticated";
-function setAuth(next, error = "") {
-  authState = next;
-  document.body.dataset.authState = next;
-  reauthOpen.hidden = next !== "deferred";
-  const submitting = next === "submitting";
-  const open = next === "prompting" || submitting;
-  if (open && !reauth.open) reauth.showModal();
-  if (!open && reauth.open) reauth.close();
-  const btn = $("[type=submit]", reauth);
-  btn.disabled = submitting;
-  btn.textContent = submitting ? "登录中…" : "登录";
-  const errorBox = $(".error", reauthForm);
-  errorBox.textContent = error;
-  errorBox.hidden = !error;
-}
-
-const requireLogin = () => (authState === "authenticated" || authState === "deferred") && setAuth("prompting");
-
 async function api(path, method = "GET", data = {}) {
   let response;
   try {
@@ -60,10 +38,6 @@ async function api(path, method = "GET", data = {}) {
       0,
       timedOut ? "timeout" : "network_error",
     );
-  }
-  if (response.status === 401 && !path.startsWith("/auth/")) {
-    requireLogin();
-    throw new ApiError("请重新登录后保存", 401, "unauthorized");
   }
   if (!response.ok) {
     const value = await response.json().catch(() => null);
@@ -152,16 +126,13 @@ let saved = snapshot();
 let formState = "clean";
 let formDirty = false;
 let formError = "";
-let formErrorIsAuth = false;
-let beforeLeave = "clean";
 const isFormBusy = () => formState === "submitting" || formState === "testing" || formState === "importing";
 const computeDirty = () => (formDirty = form ? snapshot() !== saved : false);
 const guardUnload = () => Boolean(form && formState !== "leaving" && (isFormBusy() || computeDirty()));
 
-function setForm(next, { error = "", isAuth = false, entry = null, skipLabels = false } = {}) {
+function setForm(next, { error = "", entry = null, skipLabels = false } = {}) {
   formState = next;
   formError = error;
-  formErrorIsAuth = isAuth;
   if (!form) return;
   const busy = isFormBusy();
   const changed = formDirty;
@@ -199,22 +170,9 @@ function onFormEdit(opts = {}) {
 async function leave(action) {
   if (isFormBusy()) return false;
   if (computeDirty() && !(await confirmAction("放弃未保存的更改？", "离开后，这些更改将不会保存。"))) return false;
-  if (form) {
-    beforeLeave = formState;
-    formState = "leaving";
-  }
-  try {
-    await action();
-    return true;
-  } catch (error) {
-    if (form) {
-      const dirty = computeDirty();
-      const restored = (beforeLeave === "conflict" || beforeLeave === "error") && dirty ? beforeLeave : dirty ? "dirty" : "clean";
-      const keepErr = restored === "conflict" || restored === "error";
-      setForm(restored, { error: keepErr ? formError : "", isAuth: keepErr ? formErrorIsAuth : false, skipLabels: true });
-    }
-    throw error;
-  }
+  if (form) formState = "leaving";
+  action();
+  return true;
 }
 
 $("#confirm").addEventListener("keydown", (event) => {
@@ -246,84 +204,10 @@ document.addEventListener("click", (event) => {
 window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
   if (!computeDirty()) location.reload();
-  else setForm(formState, { error: formError, isAuth: formErrorIsAuth });
-});
-
-let loggingOut = false;
-const logoutButton = $("#logout");
-logoutButton?.addEventListener("click", async () => {
-  if (loggingOut) return;
-  try {
-    await leave(async () => {
-      loggingOut = true;
-      logoutButton.disabled = true;
-      logoutButton.setAttribute("aria-busy", "true");
-      try {
-        await api("/auth/logout", "POST");
-      } finally {
-        loggingOut = false;
-        logoutButton.disabled = false;
-        logoutButton.setAttribute("aria-busy", "false");
-      }
-      location.reload();
-    });
-  } catch (error) {
-    feedback(error.message, true);
-  }
-});
-
-const loginForm = $("#login-form");
-if (loginForm) {
-  let loginState = "idle";
-  const setLogin = (next, error = "") => {
-    loginState = next;
-    const submitting = next === "submitting";
-    loginForm.dataset.formState = next;
-    loginForm.setAttribute("aria-busy", String(submitting));
-    $("button", loginForm).disabled = submitting;
-    $("button", loginForm).textContent = submitting ? "登录中…" : "登录";
-    $(".error", loginForm).textContent = error;
-    $(".error", loginForm).hidden = !error;
-  };
-  loginForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (loginState === "submitting") return;
-    setLogin("submitting");
-    try {
-      await api("/auth/login", "POST", { password: loginForm.elements.password.value });
-      setLogin("idle");
-      location.reload();
-    } catch (error) {
-      setLogin("idle", error.message);
-    }
-  });
-}
-
-reauthOpen.addEventListener("click", () => authState === "deferred" && setAuth("prompting"));
-$("#reauth-cancel").addEventListener("click", () => authState === "prompting" && setAuth("deferred"));
-reauthForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (authState !== "prompting") return;
-  setAuth("submitting");
-  try {
-    await api("/auth/login", "POST", { password: reauthForm.elements.password.value });
-    setAuth("authenticated");
-    reauthForm.reset();
-    window.dispatchEvent(new Event("barque:authenticated"));
-  } catch (error) {
-    setAuth("prompting", error.message);
-  }
-});
-reauth.addEventListener("close", () => {
-  reauthForm.reset();
-  if (authState === "prompting") setAuth("deferred");
+  else setForm(formState, { error: formError });
 });
 
 if (form) {
-  window.addEventListener("barque:authenticated", () => {
-    if (formState === "error" && formErrorIsAuth)
-      setForm(computeDirty() ? "dirty" : "clean", { skipLabels: true });
-  });
   const handleEdit = (event) => {
     if (event.target.name === "currency") event.target.value = event.target.value.toUpperCase();
     const skipLabels = page === "subscriptions" && event.target.name !== "name" && event.target.name !== "category";
@@ -350,7 +234,6 @@ if (form) {
       const conflict = page === "subscriptions" && (error.status === 409 || error.code === "revision_conflict");
       setForm(conflict ? "conflict" : "error", {
         error: error.message,
-        isAuth: !conflict && (error.status === 401 || error.code === "unauthorized"),
         skipLabels: true,
       });
     } finally {
@@ -520,8 +403,7 @@ if (page === "home") {
   let syncState = "fresh";
   let activeKey = null;
   let lastMarkup = null;
-  let lastEtag = null;
-  const initialEtag = $("#dashboard")?.dataset.etag || null;
+  let lastEtag = $("#dashboard")?.dataset.etag || null;
   let refreshing = null;
   let timer;
 
@@ -586,28 +468,22 @@ if (page === "home") {
           syncState = "fresh";
           return;
         }
-        if (response.status === 401) {
-          requireLogin();
-          throw new ApiError("请重新登录", 401, "unauthorized");
-        }
         if (!response.ok) throw new Error("无法加载订阅，请刷新后重试");
         const etag = response.headers.get("ETag");
         if (etag) lastEtag = etag;
         const markup = await response.text();
         if (markup !== lastMarkup) {
           const next = new DOMParser().parseFromString(markup, "text/html").querySelector("#dashboard");
-          if (!next) {
-            requireLogin();
-            throw new ApiError("请重新登录", 401, "unauthorized");
-          }
+          if (!next) throw new Error("无法加载订阅，请刷新后重试");
           const scroll = window.scrollY;
-          const focused = document.activeElement?.closest(".renew")?.dataset;
+          const focusedEl = document.activeElement?.closest(".renew");
+          const focusedKey = focusedEl ? controlKey(focusedEl) : null;
           $("#dashboard").replaceWith(next);
           renderDashboard();
           times();
           formatMoney();
-          if (focused) {
-            $$(".renew").find((c) => c.dataset.id === focused.id && c.dataset.payment === focused.payment && c.dataset.renewal === focused.renewal)?.focus({ preventScroll: true });
+          if (focusedKey) {
+            $$(".renew").find((c) => controlKey(c) === focusedKey)?.focus({ preventScroll: true });
           }
           window.scrollTo({ top: scroll, behavior: "instant" });
           lastMarkup = markup;
@@ -643,7 +519,7 @@ if (page === "home") {
       if (!current || current.dataset.payment !== orig.payment || current.dataset.renewal !== orig.renewal || current.getAttribute("aria-pressed") !== orig.pressed) {
         throw new Error("订阅状态已更新，请重新操作");
       }
-      const baselineEtag = lastEtag || $("#dashboard")?.dataset.etag || initialEtag;
+      const baselineEtag = lastEtag || $("#dashboard")?.dataset.etag || null;
       const result = await api("/renewal-status", "PUT", {
         subscription_id: current.dataset.id,
         payment_date: current.dataset.payment,
@@ -680,7 +556,6 @@ if (page === "home") {
     clearTimeout(timer);
     timer = setTimeout(() => refresh().catch(() => {}), 100);
   };
-  window.addEventListener("barque:authenticated", schedule);
   setInterval(schedule, 60000);
   window.addEventListener("focus", schedule);
   document.addEventListener("visibilitychange", schedule);

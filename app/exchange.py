@@ -60,7 +60,6 @@ def convert_to_cny(amount: float, currency: str, rates_cache: dict | None = None
         return round(amount, 2)
     rate = (rates_cache or {}).get("rates", {}).get(code)
     if not valid_rate(rate):
-        logger.warning("Missing or invalid exchange rate for %s", code)
         return None
     converted = amount / rate
     return round(converted, 2) if math.isfinite(converted) else None
@@ -124,9 +123,3 @@ class ExchangeService:
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Exchange rate sync failed: %s", exc)
         return cache
-
-    def amount_to_cny(
-        self, amount: float, currency: str, rates_cache: dict | None = None
-    ) -> float | None:
-        cache = rates_cache if rates_cache is not None else self.load_rates()
-        return convert_to_cny(amount, currency, cache)

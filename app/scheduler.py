@@ -6,14 +6,13 @@ import logging
 import threading
 import time
 from datetime import date, datetime, timedelta
-from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.bark import send_bark_notification
 from app.database import Database
-from app.exchange import ExchangeService, convert_to_cny
+from app.exchange import ExchangeService
 from app.subscriptions import (
     CycleState,
     build_dashboard,
@@ -27,17 +26,12 @@ logger = logging.getLogger(__name__)
 CHECK_INTERVAL_SECONDS = 300
 
 
-@lru_cache(maxsize=32)
-def _tz(timezone_name: str) -> ZoneInfo:
-    return ZoneInfo(timezone_name)
-
-
 def today_in_timezone(timezone_name: str) -> date:
     return local_now(timezone_name).date()
 
 
 def local_now(timezone_name: str) -> datetime:
-    return datetime.now(_tz(timezone_name))
+    return datetime.now(ZoneInfo(timezone_name))
 
 
 class Scheduler:
@@ -48,6 +42,10 @@ class Scheduler:
         self.thread: threading.Thread | None = None
         self.last_check_at: str | None = None
         self._check_seq = 0
+
+    @property
+    def check_state(self) -> tuple[int, str]:
+        return self._check_seq, self.last_check_at or ""
 
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
@@ -110,7 +108,6 @@ class Scheduler:
         dashboard = build_dashboard(
             config,
             rates_cache,
-            convert_to_cny,
             today,
             self.last_check_at,
             self.database.load_renewals(),
@@ -123,16 +120,22 @@ class Scheduler:
                 logger.exception("Reminder task failed")
         return dashboard
 
-    def get_dashboard(self, config=None) -> dict:
+    def get_dashboard(
+        self,
+        config=None,
+        rates_cache: dict | None = None,
+        renewals: dict[str, bool] | None = None,
+    ) -> dict:
         if config is None:
             config, rates_cache, renewals, _ = self.database.get_dashboard_snapshot()
         else:
-            rates_cache = self.database.read_state("exchange_rates", {"rates": {"CNY": 1.0}})
-            renewals = self.database.load_renewals()
+            if rates_cache is None:
+                rates_cache = self.database.read_state("exchange_rates", {"rates": {"CNY": 1.0}})
+            if renewals is None:
+                renewals = self.database.load_renewals()
         return build_dashboard(
             config,
             rates_cache,
-            convert_to_cny,
             today_in_timezone(config.app.timezone),
             self.last_check_at,
             renewals,
@@ -192,8 +195,9 @@ class Scheduler:
                 )
                 if not self.database.claim_notification(dedupe_key):
                     continue
-                body = f"{item['name']} 将于 {item['renewal_date']} 续费，剩余 {item['days_left']} 天，费用 {item['currency']} {item['amount']:.2f}"
-                if item["amount_cny"] is not None:
+                due_text = "今天到期" if item["days_left"] == 0 else f"剩余 {item['days_left']} 天"
+                body = f"{item['name']} 将于 {item['renewal_date']} 续费，{due_text}，费用 {item['currency']} {item['amount']:.2f}"
+                if item["currency"] != "CNY" and item["amount_cny"] is not None:
                     body += f"（约 ¥{item['amount_cny']:.2f}）"
                 if client is None:
                     client = httpx.Client(timeout=10)

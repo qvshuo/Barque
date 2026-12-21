@@ -8,10 +8,9 @@ from unittest.mock import patch
 
 import httpx
 
-from app.auth import Authentication
 from app.config import AppConfig, Config, SubscriptionConfig, validate_subscription_id
 from app.database import Database, NotificationStatus, SubscriptionConflictError
-from app.exchange import ExchangeService, RateStatus, resolve_rate_status
+from app.exchange import ExchangeService, RateStatus, convert_to_cny, resolve_rate_status
 from app.scheduler import Scheduler
 from app.subscriptions import (
     CycleState,
@@ -24,10 +23,8 @@ from app.subscriptions import (
     is_multi_year_period,
     next_renewal_date,
     resolve_cycle_state,
-    summarize_dashboard,
     toggle_subscription_renewal,
 )
-from app.web import create_app
 
 
 def subscription(**values):
@@ -80,14 +77,22 @@ class BillingTests(unittest.TestCase):
         ]:
             with self.subTest(today=today):
                 item = build_subscription_item(
-                    subscription(), 7, {}, convert, date.fromisoformat(today)
+                    subscription(),
+                    7,
+                    {},
+                    date.fromisoformat(today),
+                    amount_to_cny=convert,
                 )
                 self.assertEqual(
                     (item["days_left"], item["cycle_state"], item["progress_percent"]),
                     (days, state, progress),
                 )
         item = build_subscription_item(
-            subscription(payment_date="2025-01-31"), 7, {}, convert, date(2024, 12, 31)
+            subscription(payment_date="2025-01-31"),
+            7,
+            {},
+            date(2024, 12, 31),
+            amount_to_cny=convert,
         )
         self.assertEqual(item["progress_percent"], 0)
 
@@ -98,10 +103,20 @@ class BillingTests(unittest.TestCase):
             return None
 
         paid = build_subscription_item(
-            subscription(currency="ZZZ"), 7, {}, convert, date(2024, 2, 29), {key: True}
+            subscription(currency="ZZZ"),
+            7,
+            {},
+            date(2024, 2, 29),
+            {key: True},
+            amount_to_cny=convert,
         )
         next_item = build_subscription_item(
-            subscription(), 7, {}, convert, date(2024, 3, 1), {key: True}
+            subscription(),
+            7,
+            {},
+            date(2024, 3, 1),
+            {key: True},
+            amount_to_cny=convert,
         )
         self.assertEqual(paid["cycle_state"], "paid")
         self.assertEqual(next_item["cycle_state"], "normal")
@@ -122,8 +137,12 @@ class BillingTests(unittest.TestCase):
                         current_period_start(anchor, cycle, due),
                         add_cycles(anchor, cycle, count - 1),
                     )
-        before = build_subscription_item(subscription(), 0, {}, convert, date(2024, 2, 28))
-        due = build_subscription_item(subscription(), 0, {}, convert, date(2024, 2, 29))
+        before = build_subscription_item(
+            subscription(), 0, {}, date(2024, 2, 28), amount_to_cny=convert
+        )
+        due = build_subscription_item(
+            subscription(), 0, {}, date(2024, 2, 29), amount_to_cny=convert
+        )
         self.assertEqual(before["cycle_state"], "normal")
         self.assertEqual(due["cycle_state"], "urgent")
 
@@ -143,7 +162,11 @@ class BillingTests(unittest.TestCase):
             return amount if currency == "CNY" else None
 
         due_today = build_subscription_item(
-            subscription(payment_date="2024-02-29"), 7, {}, convert, date(2024, 2, 29)
+            subscription(payment_date="2024-02-29"),
+            7,
+            {},
+            date(2024, 2, 29),
+            amount_to_cny=convert,
         )
         self.assertEqual(due_today["cycle_state"], "urgent")
         self.assertEqual(due_today["progress_percent"], 0)
@@ -151,10 +174,14 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(due_today["rate_status"], "base")
 
         unsupported = build_subscription_item(
-            subscription(currency="ZZZ"), 7, {}, convert, date(2024, 2, 20)
+            subscription(currency="ZZZ"), 7, {}, date(2024, 2, 20), amount_to_cny=convert
         )
         pending = build_subscription_item(
-            subscription(currency="USD"), 7, {"rates": {"CNY": 1.0}}, convert, date(2024, 2, 20)
+            subscription(currency="USD"),
+            7,
+            {"rates": {"CNY": 1.0}},
+            date(2024, 2, 20),
+            amount_to_cny=convert,
         )
         self.assertEqual(unsupported["rate_status"], "unsupported")
         self.assertEqual(pending["rate_status"], "pending")
@@ -214,7 +241,7 @@ class BillingTests(unittest.TestCase):
             return float(amount)
 
         for anniversary in (date(2025, 1, 1), date(2026, 1, 1)):
-            dash = build_dashboard(cfg, {}, convert, anniversary)
+            dash = build_dashboard(cfg, {}, anniversary, amount_to_cny=convert)
             item = dash["category_groups"][0]["subscription_items"][0]
             self.assertEqual(item["renewal_date"], "2027-01-01")
             self.assertEqual(item["cycle_state"], "normal")
@@ -222,13 +249,9 @@ class BillingTests(unittest.TestCase):
             self.assertEqual(dash["summary"]["expiring_subscription_count"], 0)
             self.assertEqual(dash["summary"]["monthly_due_cny"], 0.0)
             self.assertEqual(dash["summary"]["yearly_estimated_cny"], 100.0)
-            self.assertEqual(
-                summarize_dashboard(cfg, {}, anniversary, amount_to_cny=convert),
-                (0, 0.0, 100.0),
-            )
 
         soon_day = date(2026, 12, 26)
-        soon_dash = build_dashboard(cfg, {}, convert, soon_day)
+        soon_dash = build_dashboard(cfg, {}, soon_day, amount_to_cny=convert)
         self.assertEqual(
             soon_dash["category_groups"][0]["subscription_items"][0]["cycle_state"], "soon"
         )
@@ -252,7 +275,7 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(toggled["summary"]["yearly_estimated_cny"], 100.0)
 
         due_day = date(2027, 1, 1)
-        due_dash = build_dashboard(cfg, {}, convert, due_day)
+        due_dash = build_dashboard(cfg, {}, due_day, amount_to_cny=convert)
         self.assertEqual(
             due_dash["category_groups"][0]["subscription_items"][0]["cycle_state"], "urgent"
         )
@@ -267,12 +290,6 @@ class DatabaseTests(unittest.TestCase):
         self.db = Database(Path(self.temp.name))
         self.addCleanup(self.db.close)
         self.scheduler = Scheduler(self.db)
-        self.app = create_app(self.db, self.scheduler, initial_password="test-password")
-        self.client = self.app.test_client()
-        self.headers = {"X-Barque-Request": "1"}
-        self.client.post(
-            "/api/auth/login", json={"password": "test-password"}, headers=self.headers
-        )
 
     def save(self, data):
         groups = self.db.get_subscription_groups()
@@ -471,6 +488,8 @@ class DatabaseTests(unittest.TestCase):
         with patch("app.scheduler.local_now", return_value=datetime(2024, 2, 22, 9)):
             self.scheduler.run_once()
         send.assert_called_once()
+        self.assertNotIn("约 ¥", send.call_args.args[2])
+        self.assertIn("剩余 7 天", send.call_args.args[2])
 
     @patch("app.exchange.httpx.get", side_effect=httpx.ConnectError("offline"))
     def test_failed_rates_keep_successful_cache(self, get):
@@ -484,7 +503,7 @@ class DatabaseTests(unittest.TestCase):
         result = service.sync_once_per_day(date(2024, 1, 2), {"USD"})
         self.assertEqual(result, cache)
         self.assertEqual(self.db.read_state("exchange_rates", {}), cache)
-        self.assertAlmostEqual(service.amount_to_cny(10, "USD", result), 71.43)
+        self.assertAlmostEqual(convert_to_cny(10, "USD", result), 71.43)
 
     @patch("app.exchange.httpx.get")
     def test_unknown_currency_does_not_poison_rates_request(self, get):
@@ -492,8 +511,8 @@ class DatabaseTests(unittest.TestCase):
         service = ExchangeService(self.db, "UTC")
         cache = service.sync_once_per_day(date(2024, 1, 1), {"USD", "ZZZ"})
         self.assertEqual(get.call_args.kwargs["params"]["to"], "USD")
-        self.assertIsNone(service.amount_to_cny(10, "ZZZ", cache))
-        self.assertAlmostEqual(service.amount_to_cny(10, "USD", cache), 71.43)
+        self.assertIsNone(convert_to_cny(10, "ZZZ", cache))
+        self.assertAlmostEqual(convert_to_cny(10, "USD", cache), 71.43)
 
     def test_write_through_cache_isolation_and_versioning(self):
         v0 = self.db.data_version
@@ -581,14 +600,51 @@ class DatabaseTests(unittest.TestCase):
                 conn.execute("SELECT COUNT(*) FROM notification_attempts").fetchone()[0], 0
             )
 
-    def test_invalid_login_does_not_touch_database(self):
-        auth = Authentication(self.db, "secret-pass")
-        with patch.object(self.db, "connect", side_effect=AssertionError("should not connect")):
-            self.assertIsNone(auth.login("wrong-pass"))
-            self.assertIsNone(auth.login(12345))
-        token = auth.login("secret-pass")
-        self.assertIsNotNone(token)
-        self.assertTrue(auth.authenticated(token))
+    def test_legacy_auth_artifacts_are_cleaned_on_init(self):
+        import sqlite3
+        from contextlib import closing
+
+        legacy_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(legacy_dir.cleanup)
+        db_path = Path(legacy_dir.name) / "barque.sqlite3"
+        with closing(sqlite3.connect(db_path)) as conn:
+            with conn:
+                conn.executescript("""
+                    CREATE TABLE settings (id INTEGER PRIMARY KEY CHECK(id = 1), value TEXT NOT NULL);
+                    CREATE TABLE subscriptions (
+                        id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL,
+                        billing_cycle TEXT NOT NULL,
+                        billing_interval INTEGER NOT NULL DEFAULT 1 CHECK(billing_interval >= 1),
+                        payment_date TEXT NOT NULL,
+                        amount REAL NOT NULL CHECK(amount >= 0), currency TEXT NOT NULL,
+                        notify_enabled INTEGER NOT NULL CHECK(notify_enabled IN (0, 1))
+                    );
+                    CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL);
+                    CREATE TABLE notification_attempts (
+                        cycle_key TEXT PRIMARY KEY, status TEXT NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, retry_at REAL NOT NULL,
+                        error TEXT
+                    );
+                    CREATE TABLE renewals (cycle_key TEXT PRIMARY KEY);
+                    INSERT INTO settings VALUES (1, '{"timezone":"Asia/Shanghai","remind_before_days":7,"notify_url":"","reminder_time":"09:00"}');
+                    INSERT INTO state VALUES ('access', '{"password_hash":"scrypt:legacy"}');
+                    INSERT INTO state VALUES ('exchange_rates', '{"date":"2026-01-01","rates":{"CNY":1.0}}');
+                    INSERT INTO sessions VALUES ('deadbeef', 9999999999.0);
+                    INSERT INTO subscriptions VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '旧订阅', '软件', 'year', 1, '2024-01-01', 100, 'CNY', 1);
+                """)
+                conn.execute("PRAGMA user_version=2")
+        reopened = Database(Path(legacy_dir.name))
+        self.addCleanup(reopened.close)
+        with reopened.connect() as conn:
+            tables = {
+                row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            self.assertNotIn("sessions", tables)
+            state_keys = {row[0] for row in conn.execute("SELECT key FROM state")}
+            self.assertNotIn("access", state_keys)
+            self.assertIn("exchange_rates", state_keys)
+        self.assertEqual(len(reopened.get_config().subscriptions), 1)
 
     def test_billing_interval_validation_and_roundtrip(self):
         for valid in (1, 3, 100):
@@ -675,11 +731,13 @@ class DatabaseTests(unittest.TestCase):
         send.assert_not_called()
 
         with (
-            patch("app.scheduler.today_in_timezone", return_value=date(2026, 12, 26)),
-            patch("app.scheduler.local_now", return_value=datetime(2026, 12, 26, 9, 0)),
+            patch("app.scheduler.today_in_timezone", return_value=date(2027, 1, 1)),
+            patch("app.scheduler.local_now", return_value=datetime(2027, 1, 1, 9, 0)),
         ):
             self.scheduler.run_once()
         send.assert_called_once()
+        self.assertIn("今天到期", send.call_args.args[2])
+        self.assertNotIn("约 ¥", send.call_args.args[2])
 
     def test_changing_billing_interval_prunes_renewals_and_blocks_stale_delivery(self):
         sub = subscription(billing_cycle="year", billing_interval=1, payment_date="2024-01-31")

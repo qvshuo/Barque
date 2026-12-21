@@ -2,7 +2,6 @@
 
 import gzip
 import hashlib
-import os
 import threading
 from dataclasses import asdict
 from functools import lru_cache
@@ -19,9 +18,8 @@ from flask import (
 )
 from werkzeug.exceptions import HTTPException
 
-from app.auth import COOKIE_NAME, SESSION_SECONDS, Authentication, RateLimitError
 from app.bark import send_bark_notification
-from app.config import MAX_BILLING_INTERVAL, Config, validate_settings
+from app.config import MAX_BILLING_INTERVAL, validate_settings
 from app.database import Database, SubscriptionConflictError
 from app.exchange import DEFAULT_CURRENCIES
 from app.scheduler import Scheduler, today_in_timezone
@@ -69,26 +67,15 @@ _COMPRESSIBLE = {
 }
 
 
-def _encoding_preference() -> tuple[bool, bool, bool]:
+def _prefers_gzip() -> bool:
     encodings = request.accept_encodings
-    names = {name.lower() for name, _q in encodings}
-    identity_allowed = not (
-        ("identity" in names and encodings["identity"] == 0)
-        or ("*" in names and encodings["*"] == 0 and "identity" not in names)
-    )
-    gzip_q = encodings["gzip"]
-    return (
-        identity_allowed,
-        gzip_q > 0,
-        gzip_q > 0 and (not identity_allowed or gzip_q >= encodings["identity"]),
-    )
+    return encodings["gzip"] > 0 and encodings["gzip"] >= encodings["identity"]
 
 
 def create_app(
     database: Database,
     scheduler: Scheduler,
     static_dir: Path | None = None,
-    initial_password: str | None = None,
 ) -> Flask:
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
@@ -113,46 +100,24 @@ def create_app(
         cycle_label=cycle_label,
         max_billing_interval=MAX_BILLING_INTERVAL,
     )
-    auth = Authentication(database, initial_password)
     render_lock = threading.Lock()
-    render_cache: dict[tuple[str, bool], tuple[bytes, bytes]] = {}
+    render_cache: dict[tuple[str, bool], bytes] = {}
 
-    def dashboard_etag(config: Config) -> str:
-        today = today_in_timezone(config.app.timezone).isoformat()
-        raw = f"{database.data_version}:{today}:{scheduler._check_seq}:{scheduler.last_check_at or ''}"
+    def dashboard_etag(timezone: str, data_version: int) -> str:
+        today = today_in_timezone(timezone).isoformat()
+        seq, checked_at = scheduler.check_state
+        raw = f"{data_version}:{today}:{seq}:{checked_at}"
         return f'W/"{hashlib.sha256(raw.encode()).hexdigest()[:16]}"'
-
-    def cookie_flags():
-        return {
-            "path": "/",
-            "httponly": True,
-            "secure": request.is_secure or os.environ.get("BARQUE_SECURE_COOKIE") == "1",
-            "samesite": "Strict",
-        }
 
     @app.before_request
     def same_origin_mutations():
         if request.method not in {"POST", "PUT", "DELETE", "PATCH"}:
             return None
-        if request.endpoint == "login" and not request.is_json:
-            return render_template(
-                "login.html",
-                page="login",
-                login_error="登录需要 JavaScript，请启用后返回登录页面。",
-            ), 403
         # JSON plus a custom header requires a same-origin request or a CORS preflight.
         if request.headers.get("X-Barque-Request") != "1" or not request.is_json:
             return jsonify(error="请求必须来自 Barque 界面并使用 JSON", code="forbidden"), 403
         if request.headers.get("Sec-Fetch-Site") == "cross-site":
             return jsonify(error="不允许跨站修改", code="forbidden"), 403
-
-    @app.before_request
-    def require_password():
-        public = {"index", "assets", "icons", "auth_status", "login", "health"}
-        if request.endpoint not in public and not auth.authenticated(
-            request.cookies.get(COOKIE_NAME)
-        ):
-            return jsonify(error="请先输入访问密码", code="unauthorized"), 401
 
     @app.errorhandler(ValueError)
     def invalid(error):
@@ -173,32 +138,6 @@ def create_app(
         if not isinstance(value, dict):
             raise ValueError("请求内容必须是 JSON 对象")
         return value
-
-    @app.get("/api/auth/session")
-    def auth_status():
-        return jsonify(authenticated=auth.authenticated(request.cookies.get(COOKIE_NAME)))
-
-    @app.post("/api/auth/login")
-    def login():
-        try:
-            token = auth.login(body().get("password"))
-        except (RateLimitError, PermissionError) as exc:
-            response = jsonify(error=str(exc), code="rate_limited")
-            response.headers["Retry-After"] = str(getattr(exc, "retry_after", 60))
-            return response, 429
-        if token is None:
-            return jsonify(error="密码不正确", code="invalid_credentials"), 401
-        response = jsonify(authenticated=True)
-        response.set_cookie(COOKIE_NAME, token, max_age=SESSION_SECONDS, **cookie_flags())
-        return response
-
-    @app.post("/api/auth/logout")
-    def logout():
-        body()
-        auth.logout(request.cookies.get(COOKIE_NAME))
-        response = jsonify(authenticated=False)
-        response.delete_cookie(COOKIE_NAME, **cookie_flags())
-        return response
 
     @app.get("/api/settings")
     def settings():
@@ -235,8 +174,8 @@ def create_app(
     @app.put("/api/renewal-status")
     def renewal_status():
         data = body()
-        config, rates_cache, renewals, _ = database.get_dashboard_snapshot()
-        previous_etag = dashboard_etag(config)
+        config, rates_cache, renewals, data_version = database.get_dashboard_snapshot()
+        previous_etag = dashboard_etag(config.app.timezone, data_version)
         result = toggle_subscription_renewal(
             config=config,
             rates_cache=rates_cache,
@@ -253,7 +192,7 @@ def create_app(
             | {
                 "monthly_due_cny_formatted": money(result["summary"]["monthly_due_cny"]),
                 "previous_etag": previous_etag,
-                "dashboard_etag": dashboard_etag(config),
+                "dashboard_etag": dashboard_etag(config.app.timezone, database.data_version),
             }
         )
 
@@ -279,14 +218,8 @@ def create_app(
         return jsonify(status="ok")
 
     @app.get("/")
-    @app.get("/admin")
-    @app.get("/admin/")
     def index():
-        if not auth.authenticated(request.cookies.get(COOKIE_NAME)):
-            return render_template("login.html", page="login")
-        page = request.args.get(
-            "page", "subscriptions" if request.path.startswith("/admin") else "home"
-        )
+        page = request.args.get("page", "home")
         if page == "settings":
             return render_template(
                 "settings.html", page=page, settings=asdict(database.get_config().app)
@@ -311,17 +244,17 @@ def create_app(
                 blank_subscription=blank,
             )
         is_fragment = request.headers.get("X-Barque-Fragment") == "dashboard"
-        config = database.get_config()
-        etag = dashboard_etag(config)
+        config, rates_cache, renewals, data_version = database.get_dashboard_snapshot()
+        etag = dashboard_etag(config.app.timezone, data_version)
         if is_fragment and request.headers.get("If-None-Match") == etag:
             response = Response(status=304, mimetype="text/html")
             response.headers["ETag"] = etag
             return response
         cache_key = (etag, is_fragment)
         with render_lock:
-            cached = render_cache.get(cache_key)
-        if cached is None:
-            dashboard_data = scheduler.get_dashboard(config)
+            raw_bytes = render_cache.get(cache_key)
+        if raw_bytes is None:
+            dashboard_data = scheduler.get_dashboard(config, rates_cache, renewals)
             missing_rates = any(
                 item["amount_cny"] is None
                 for group in dashboard_data["category_groups"]
@@ -334,29 +267,21 @@ def create_app(
                 dashboard_etag=etag,
                 missing_rates=missing_rates,
             ).encode("utf-8")
-            gzip_bytes = gzip.compress(raw_bytes, compresslevel=1, mtime=0)
             with render_lock:
                 if len(render_cache) >= 8:
                     render_cache.clear()
-                render_cache[cache_key] = (raw_bytes, gzip_bytes)
-        else:
-            raw_bytes, gzip_bytes = cached
-        identity_allowed, _, prefers_gzip = _encoding_preference()
-        use_gzip = prefers_gzip and (len(gzip_bytes) < len(raw_bytes) or not identity_allowed)
-        response = Response(gzip_bytes if use_gzip else raw_bytes, mimetype="text/html")
-        if use_gzip:
-            response.headers["Content-Encoding"] = "gzip"
+                render_cache[cache_key] = raw_bytes
+        response = Response(raw_bytes, mimetype="text/html")
         if is_fragment:
             response.headers["ETag"] = etag
         return response
 
     @app.get("/assets/<path:filename>")
     def assets(filename):
-        _, _, prefers_gzip = _encoding_preference()
         compressed = (
             filename.endswith((".js", ".css"))
             and not request.headers.get("Range")
-            and prefers_gzip
+            and _prefers_gzip()
             and (dist / (filename + ".gz")).is_file()
         )
         response = send_from_directory(
@@ -386,31 +311,18 @@ def create_app(
     def response_headers(response):
         if request.endpoint not in {"assets", "icons"} or response.status_code >= 400:
             response.headers["Cache-Control"] = "no-store"
-        compressible = response.mimetype in _COMPRESSIBLE
-        identity_allowed, gzip_allowed, prefers_gzip = _encoding_preference()
-        if (
-            response.status_code == 200
-            and not response.headers.get("Content-Encoding")
-            and not identity_allowed
-            and not (compressible and gzip_allowed)
-        ):
-            response.close()
-            response = jsonify(error="不支持请求的内容编码", code="not_acceptable")
-            response.status_code = 406
-            response.headers["Cache-Control"] = "no-store"
-            compressible = True
-        if compressible:
+        if response.mimetype in _COMPRESSIBLE:
             response.vary.add("Accept-Encoding")
             if (
                 response.status_code == 200
                 and not response.headers.get("Content-Encoding")
                 and not response.headers.get("Content-Range")
-                and prefers_gzip
+                and _prefers_gzip()
             ):
                 response.direct_passthrough = False
                 data = response.get_data()
                 packed = gzip.compress(data, compresslevel=1, mtime=0)
-                if len(packed) < len(data) or not identity_allowed:
+                if len(packed) < len(data):
                     response.set_data(packed)
                     response.headers["Content-Encoding"] = "gzip"
                     etag, _ = response.get_etag()

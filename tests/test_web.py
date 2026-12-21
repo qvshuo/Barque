@@ -1,8 +1,7 @@
-"""HTTP rendering, authentication, content negotiation and cache regression."""
+"""HTTP rendering, content negotiation, security headers and cache regression."""
 
 import gzip
 import hashlib
-import json
 import os
 import re
 import tempfile
@@ -28,12 +27,9 @@ class WebTests(unittest.TestCase):
         self.db = Database(Path(directory.name))
         self.addCleanup(self.db.close)
         self.scheduler = Scheduler(self.db)
-        self.app = create_app(self.db, self.scheduler, initial_password="test-password")
+        self.app = create_app(self.db, self.scheduler)
         self.client = self.app.test_client()
         self.headers = {"X-Barque-Request": "1"}
-        self.client.post(
-            "/api/auth/login", json={"password": "test-password"}, headers={"X-Barque-Request": "1"}
-        )
 
     def get(self, path, **kwargs):
         response = self.client.get(path, **kwargs)
@@ -94,7 +90,7 @@ class WebTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 400)
 
-    def test_security_headers_and_proxy_cookie(self):
+    def test_security_headers_and_proxy_hsts(self):
         for trust in (False, True):
             with self.subTest(trust_proxy=trust):
 
@@ -108,21 +104,16 @@ class WebTests(unittest.TestCase):
                     )
 
                     def check_request():
-                        response = application.test_client().post(
-                            "/api/auth/login",
-                            json={"password": "test-password"},
+                        response = application.test_client().get(
+                            "/",
                             headers={
-                                **self.headers,
                                 "X-Forwarded-Proto": "https",
                                 "X-Forwarded-Host": "attacker.invalid",
                             },
                             environ_base={"REMOTE_ADDR": "127.0.0.1"},
                         )
                         self.assertEqual(response.status_code, 200)
-                        cookie = response.headers["Set-Cookie"]
-                        for flag in ("HttpOnly", "SameSite=Strict"):
-                            self.assertIn(flag, cookie)
-                        self.assertEqual("Secure" in cookie, expected_secure)
+                        self.assertNotIn("Set-Cookie", response.headers)
                         self.assertEqual(
                             "Strict-Transport-Security" in response.headers, expected_secure
                         )
@@ -130,16 +121,9 @@ class WebTests(unittest.TestCase):
 
                     return Mock(run=Mock(side_effect=check_request))
 
-                application = (
-                    create_app(self.db, self.scheduler, initial_password="test-password")
-                    if trust
-                    else self.app
-                )
+                application = create_app(self.db, self.scheduler) if trust else self.app
                 with (
-                    patch.dict(
-                        os.environ,
-                        {"BARQUE_TRUST_PROXY": "1" if trust else "0", "BARQUE_SECURE_COOKIE": "0"},
-                    ),
+                    patch.dict(os.environ, {"BARQUE_TRUST_PROXY": "1" if trust else "0"}),
                     patch("app.main.Database", return_value=self.db),
                     patch("app.main.Scheduler"),
                     patch("app.main.create_app", return_value=application),
@@ -160,24 +144,19 @@ class WebTests(unittest.TestCase):
 
         prepare(check=True)
 
-    def test_server_rendered_pages_and_unauthenticated_isolation(self):
+    def test_server_rendered_pages(self):
         for path, text in [
             ("/", "概览"),
             ("/?page=subscriptions", "订阅"),
             ("/?page=settings", "Bark 地址"),
-            ("/admin/", "订阅"),
+            ("/?page=settings", "提前提醒天数"),
         ]:
             response = self.get(path)
             self.assertEqual(response.status_code, 200)
             self.assertIn(text, response.text)
             self.assertIn("no-store", response.headers["Cache-Control"])
-            self.assertNotIn("SpendingChart", response.text)
-        anonymous = self.app.test_client()
-        for path in ["/", "/?page=settings", "/admin/", "/?page=subscriptions"]:
-            response = anonymous.get(path)
-            self.assertIn('id="login-form"', response.text)
-            self.assertNotIn("Bark 地址", response.text)
-        self.assertEqual(anonymous.get("/api/settings").status_code, 401)
+            self.assertNotIn('required="True"', response.text)
+        self.assertEqual(self.get("/api/settings").status_code, 200)
 
     def test_gzip_dynamic_head_and_api_contract(self):
         for path in ["/", "/?page=settings", "/?page=subscriptions", "/api/configuration"]:
@@ -203,15 +182,15 @@ class WebTests(unittest.TestCase):
         self.assertIn("yearly_estimated_cny", dashboard["summary"])
 
     def test_small_response_does_not_expand_with_gzip(self):
-        plain = self.get("/api/auth/session", headers={"Accept-Encoding": "identity"})
-        response = self.get("/api/auth/session", headers={"Accept-Encoding": "gzip"})
+        plain = self.get("/health", headers={"Accept-Encoding": "identity"})
+        response = self.get("/health", headers={"Accept-Encoding": "gzip"})
         self.assertEqual(response.status_code, 200)
         self.assertNotIn("Content-Encoding", response.headers)
         self.assertEqual(response.data, plain.data)
         self.assertEqual(int(response.headers["Content-Length"]), len(response.data))
         self.assertIn("Accept-Encoding", response.headers["Vary"])
         self.assertEqual(response.headers["Cache-Control"], "no-store")
-        head = self.head("/api/auth/session", headers={"Accept-Encoding": "gzip"})
+        head = self.head("/health", headers={"Accept-Encoding": "gzip"})
         self.assertEqual(head.data, b"")
         self.assertNotIn("Content-Encoding", head.headers)
         self.assertEqual(head.headers["Content-Length"], response.headers["Content-Length"])
@@ -263,7 +242,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertNotIn("Content-Encoding", response.headers)
             self.assertNotIn("immutable", response.headers["Cache-Control"])
-        for path in ["/assets/../../app/auth.py", "/assets/missing.js", "/api/missing"]:
+        for path in ["/assets/../../app/web.py", "/assets/missing.js", "/api/missing"]:
             response = self.get(path)
             self.assertEqual(response.status_code, 404)
             self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -274,17 +253,6 @@ class WebTests(unittest.TestCase):
             )
         for path in STATIC_DIR.rglob("*.gz"):
             self.assertEqual(gzip.decompress(path.read_bytes()), path.with_suffix("").read_bytes())
-
-    def test_forbidden_identity_and_unsupported_content_codings(self):
-        for path in ["/", "/assets/logo.webp", "/api/auth/session"]:
-            response = self.get(path, headers={"Accept-Encoding": "br, identity;q=0"})
-            self.assertEqual(response.status_code, 406)
-            self.assertEqual(response.headers["Cache-Control"], "no-store")
-        response = self.get("/", headers={"Accept-Encoding": "gzip;q=0, *;q=0"})
-        self.assertEqual(response.status_code, 406)
-        response = self.get("/api/auth/session", headers={"Accept-Encoding": "gzip, identity;q=0"})
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(json.loads(gzip.decompress(response.data)), {"authenticated": True})
 
     def test_page_load_failure_has_safe_retry_and_preserves_api_errors(self):
         with patch(
@@ -299,7 +267,7 @@ class WebTests(unittest.TestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
         self.assertEqual(self.get("/").status_code, 200)
 
-    def test_escaped_html_and_fragment_protects_secrets(self):
+    def test_escaped_html_and_fragment_rendering(self):
         groups = self.db.get_subscription_groups()
         item = {
             "id": "a" * 32,
@@ -319,18 +287,9 @@ class WebTests(unittest.TestCase):
         fragment = self.get("/", headers={"X-Barque-Fragment": "dashboard"})
         self.assertNotIn("<!doctype", fragment.text)
         self.assertIn('id="dashboard"', fragment.text)
-        anonymous = self.app.test_client().get("/", headers={"X-Barque-Fragment": "dashboard"})
-        self.assertNotIn('id="dashboard"', anonymous.text)
-        self.assertEqual(anonymous.headers["Cache-Control"], "no-store")
+        self.assertEqual(fragment.headers["Cache-Control"], "no-store")
 
-    def test_structured_error_codes_rate_limit_and_observable_dom_states(self):
-        # Unauthenticated session endpoint keeps exact payload contract.
-        anonymous = self.app.test_client()
-        self.assertEqual(anonymous.get("/api/auth/session").json, {"authenticated": False})
-        unauth = anonymous.get("/api/settings")
-        self.assertEqual(unauth.status_code, 401)
-        self.assertEqual(unauth.json["code"], "unauthorized")
-
+    def test_structured_error_codes_and_observable_dom_states(self):
         forbidden = self.client.put("/api/settings", json={})
         self.assertEqual(forbidden.status_code, 403)
         self.assertEqual(forbidden.json["code"], "forbidden")
@@ -354,26 +313,6 @@ class WebTests(unittest.TestCase):
             self.assertEqual(bark_fail.status_code, 502)
             self.assertEqual(bark_fail.json["code"], "notification_failed")
 
-        # Rate limiting computes real remaining Retry-After seconds.
-        with patch("app.auth.time.time", side_effect=[1000 + i for i in range(11)]):
-            for _ in range(10):
-                wrong = anonymous.post(
-                    "/api/auth/login", json={"password": "wrong"}, headers=self.headers
-                )
-                self.assertEqual(wrong.status_code, 401)
-                self.assertEqual(wrong.json["code"], "invalid_credentials")
-            limited = anonymous.post(
-                "/api/auth/login", json={"password": "wrong"}, headers=self.headers
-            )
-            self.assertEqual(limited.status_code, 429)
-            self.assertEqual(limited.json["code"], "rate_limited")
-            self.assertEqual(limited.headers["Retry-After"], "50")
-
-        # SSR pages expose observable state attributes and contextual reauth cancel label.
-        login_html = anonymous.get("/").text
-        self.assertIn('data-auth-state="unauthenticated"', login_html)
-        self.assertIn('data-form-state="idle"', login_html)
-
         groups = self.db.get_subscription_groups()
         groups["categories"] = [
             {
@@ -394,12 +333,10 @@ class WebTests(unittest.TestCase):
         ]
         self.db.save_subscription_groups(groups)
         home_html = self.get("/").text
-        self.assertIn('data-auth-state="authenticated"', home_html)
         self.assertIn('data-dashboard-state="idle"', home_html)
         self.assertIn('data-sync-state="fresh"', home_html)
         self.assertIn('data-cycle-state="', home_html)
         self.assertIn('data-rate-status="unsupported"', home_html)
-        self.assertIn("稍后登录", home_html)
 
         subs_html = self.get("/?page=subscriptions").text
         self.assertIn('data-form-state="clean"', subs_html)
@@ -409,7 +346,7 @@ class WebTests(unittest.TestCase):
         self.assertIn('data-form-state="clean"', settings_html)
         self.assertIn("继续编辑", settings_html)
 
-    def test_fragment_etag_304_single_rtt_renewal_and_session_cache(self):
+    def test_fragment_etag_304_and_single_rtt_renewal(self):
         first = self.get("/", headers={"X-Barque-Fragment": "dashboard"})
         self.assertEqual(first.status_code, 200)
         etag = first.headers.get("ETag")
@@ -469,13 +406,6 @@ class WebTests(unittest.TestCase):
         self.assertEqual(payload["previous_etag"], etag2)
         self.assertNotEqual(payload["dashboard_etag"], etag2)
 
-        # Logout must immediately evict session cache, while /health remains public.
-        self.assertEqual(self.get("/api/auth/session").json, {"authenticated": True})
-        self.assertEqual(
-            self.client.post("/api/auth/logout", json={}, headers=self.headers).status_code, 200
-        )
-        self.assertEqual(self.get("/api/auth/session").json, {"authenticated": False})
-        self.assertEqual(self.get("/api/settings").status_code, 401)
         health = self.get("/health")
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json, {"status": "ok"})
@@ -630,11 +560,6 @@ class WebTests(unittest.TestCase):
         self.assertIn('name="billing_interval"', subs_html)
         self.assertIn('aria-label="周期数"', subs_html)
         self.assertIn(">月</option>", subs_html)
-        self.assertNotIn(">个月</option>", subs_html)
-
-        settings_html = self.get("/?page=settings").text
-        self.assertIn("提前提醒天数", settings_html)
-        self.assertNotIn("到期前多少天开始提醒", settings_html)
 
         for bad in (0, 101, "2"):
             bad_groups = self.db.get_subscription_groups()

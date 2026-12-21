@@ -188,6 +188,8 @@ class Database:
                     "ALTER TABLE subscriptions ADD COLUMN billing_interval INTEGER NOT NULL DEFAULT 1 CHECK(billing_interval >= 1)"
                 )
                 connection.execute("PRAGMA user_version=2")
+            connection.execute("DROP TABLE IF EXISTS sessions")
+            connection.execute("DELETE FROM state WHERE key = 'access'")
 
     @staticmethod
     def _ordered(subscriptions, order):
