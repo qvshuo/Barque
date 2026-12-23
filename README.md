@@ -15,6 +15,6 @@ cp docker-compose.example.yml docker-compose.yml
 docker compose up -d --build
 ```
 
-打开 `http://localhost:6730`，在「设置」页填写 Bark 推送地址即可。
+浏览器访问 `http://127.0.0.1:6730`，在「设置」页配置 Bark 推送地址并添加订阅即可。
 
 更多说明见 [配置与运行规范](docs/configuration.md)。
