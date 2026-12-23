@@ -11,6 +11,7 @@
 ```shell
 git clone https://github.com/qvshuo/Barque.git --depth=1
 cd Barque
+cp docker-compose.example.yml docker-compose.yml
 docker compose up -d --build
 ```
 
