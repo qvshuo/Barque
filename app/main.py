@@ -32,7 +32,7 @@ def main() -> None:
     server = create_server(
         app,
         host="0.0.0.0",
-        port=8080,
+        port=6730,
         threads=8,
         trusted_proxy="*" if trust_proxy else None,
         trusted_proxy_headers={"x-forwarded-proto"} if trust_proxy else set(),
@@ -44,7 +44,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     scheduler.start()
-    logging.getLogger(__name__).info("Barque ready on :8080")
+    logging.getLogger(__name__).info("Barque ready on :6730")
     try:
         server.run()
     finally:

@@ -4,7 +4,7 @@ services:
     container_name: barque
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:6730:6730"
     volumes:
       - barque-data:/app/data
 
