@@ -1,0 +1,95 @@
+name: Publish Barque
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'qvshuo/Barque' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/qvshuo/barque
+      VERSION: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Require a stable version tag
+        run: '[[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+      - name: Verify application
+        run: |
+          python -m pip install -r requirements-dev.txt
+          python -m pip check
+          python -m playwright install --with-deps chromium
+          python -W error::ResourceWarning -m unittest discover -s tests -v
+          python -W error::ResourceWarning -m tests.browser -v
+          python tools/prepare_assets.py --check
+          ruff check app tests tools
+          ruff format --check app tests tools
+
+      # Load both platforms locally so the tested image is the one we push.
+      - uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          load: true
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=barque
+          cache-to: type=gha,mode=max,scope=barque
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Check Compose and start each platform
+        env:
+          BARQUE_VERSION: ${{ env.VERSION }}
+        run: |
+          docker compose --env-file .env.example config --quiet
+          for arch in amd64 arm64; do
+            export DOCKER_DEFAULT_PLATFORM="linux/$arch"
+            docker compose up -d --pull never --wait --wait-timeout 90
+            container=$(docker compose ps -q barque)
+            test "$(docker inspect -f '{{.ImageManifestDescriptor.platform.architecture}}' "$container")" = "$arch"
+            curl -fsS http://127.0.0.1:6730/health
+            docker compose down -v
+          done
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish verified image
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:$GITHUB_SHA"
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$VERSION" == "$latest" ]]; then
+            docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE@$DIGEST"
+          fi

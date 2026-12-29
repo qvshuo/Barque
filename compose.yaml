@@ -1,0 +1,20 @@
+services:
+  barque:
+    image: ghcr.io/qvshuo/barque:${BARQUE_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BARQUE_PORT:-6730}:6730"
+    environment:
+      LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+      BARQUE_TRUST_PROXY: "${BARQUE_TRUST_PROXY:-0}"
+    volumes:
+      - barque-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  barque-data:
